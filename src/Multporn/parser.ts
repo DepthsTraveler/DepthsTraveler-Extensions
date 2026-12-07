@@ -46,7 +46,10 @@ export function parseList(html: string): { items: ListItem[]; hasNext: boolean }
     seen.add(path);
     const cell = $(el).closest(".views-row, td");
     const img = cell.find("img").first();
-    items.push({ path, title: $(el).text().trim(), cover: absolute(img.attr("src")) });
+    // Lists show some explicit covers through a blurred image style; the
+    // comic's own page shows them unblurred, so ask for the normal list size.
+    const cover = absolute(img.attr("src")).replace(/\/styles\/blur_[a-z0-9_]+\//, "/styles/search_comics/");
+    items.push({ path, title: $(el).text().trim(), cover });
   });
   return { items, hasNext: $(".pager-next a").length > 0 };
 }
@@ -114,7 +117,8 @@ export function parseIndex(html: string, prefix: string): { items: { path: strin
     const name = $(el).text().trim();
     if (!name || !href.startsWith(`/${prefix}`)) return;
     const path = href.slice(1);
-    if (path.split("/").length !== 2 || seen.has(path)) return;
+    // One level below the prefix: "manga/x", "user_content/artists/x".
+    if (path.split("/").length !== prefix.split("/").length || seen.has(path)) return;
     seen.add(path);
     items.push({ path, name });
   });

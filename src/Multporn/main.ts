@@ -67,6 +67,14 @@ const ARTIST_LOOKUPS: Lookup[] = [
     keep: "gay_porn_comics/",
   },
   {
+    id: "uploads",
+    label: "Uploads",
+    prefix: "user_content/artists/",
+    // One list of every uploads artist, about 300 a page.
+    index: (_l, page) => `/user_content/artists${page ? `?page=${page}` : ""}`,
+    keep: "mp",
+  },
+  {
     id: "manga",
     label: "Manga",
     prefix: "authors_hentai_comics/",
@@ -88,6 +96,7 @@ const SEARCH_MODES: SortingOption[] = [
   { id: "artist-all", label: "Artist: All" },
   { id: "artist-comics", label: "Artist: Comics" },
   { id: "artist-gay", label: "Artist: Gay" },
+  { id: "artist-uploads", label: "Artist: Uploads" },
   { id: "artist-manga", label: "Author: Manga" },
   { id: "tag-all", label: "Tag: All" },
   ...TAG_PAGES.map((t) => ({ id: `tag-${t.id}`, label: `Tag: ${t.label}` })),
