@@ -77,12 +77,14 @@ const SITE_NAMES: Record<SiteId, string> = {
   gelbooru: "Gelbooru",
   paheal: "rule34.paheal.net",
   tbib: "TBIB",
+  yandere: "yande.re",
 };
 
-const DEFAULT_HOME_SITES: SiteId[] = ["rule34xxx", "e621", "danbooru", "gelbooru", "paheal", "tbib"];
+const DEFAULT_HOME_SITES: SiteId[] = ["rule34xxx", "e621", "danbooru", "gelbooru", "paheal", "tbib", "yandere"];
 /** Sites that existed when home sites were last saved; sites added since show by default. */
 const HOME_SITES_KNOWN_KEY = "r34_home_sites_known";
 const SITES_BEFORE_KNOWN_KEY: SiteId[] = ["rule34xxx", "e621", "danbooru", "gelbooru", "paheal"];
+/** Saved "known" lists from before yande.re count it as new, so it shows by default. */
 
 export interface Credentials {
   userId: string;

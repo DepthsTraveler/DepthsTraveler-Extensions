@@ -531,6 +531,85 @@ const paheal: Site = {
   },
 };
 
+/**
+ * yande.re (Moebooru): high-resolution anime art and scans. Posts carry
+ * dates, scores and sample images, but not tag types, so titles fall back to
+ * the post number. It hosts almost no GIFs, so it has no GIFs sort.
+ */
+interface YanderePost {
+  id: number;
+  tags: string;
+  created_at?: number;
+  score?: number;
+  rating?: string;
+  file_url?: string;
+  sample_url?: string;
+  preview_url?: string;
+  jpeg_url?: string;
+}
+
+function yanderePost(post: YanderePost): BooruPost | undefined {
+  const fileUrl = post.file_url;
+  if (!isImage(fileUrl)) return undefined;
+  return {
+    site: "yandere",
+    id: String(post.id),
+    fileUrl,
+    previewUrl: post.preview_url || post.sample_url || fileUrl,
+    sampleUrl: post.sample_url || post.jpeg_url || undefined,
+    tags: splitTags(post.tags),
+    artists: [],
+    characters: [],
+    copyrights: [],
+    score: post.score ?? 0,
+    rating: ratingFromLetter(post.rating),
+    isGif: GIF_FILE.test(fileUrl),
+    createdAt: post.created_at ? post.created_at * 1000 : undefined,
+  };
+}
+
+async function yandereRequest(tags: string[], page: number, limit: number): Promise<YanderePost[]> {
+  const { status, body } = await get(
+    `https://yande.re/post.json?limit=${limit}&page=${page}&tags=${encodeURIComponent(tags.join(" "))}`,
+  );
+  if (status >= 400) throw new Error(`yande.re returned an error (status ${status}).`);
+  const json = parseJson<YanderePost[] | { reason?: string; message?: string }>(body, "yande.re");
+  if (json && !Array.isArray(json)) throw new Error(`yande.re: ${json.reason ?? json.message ?? "search failed"}`);
+  return json ?? [];
+}
+
+const yandere: Site = {
+  id: "yandere",
+  name: "yande.re",
+  maxBatch: 1000,
+  requestDelay: 0,
+  tagLimit: 6,
+  sorts: ["new", "score"],
+  needsKey: false,
+  async search(tags, page, sort, beforeId, limit = PAGE_SIZE, window) {
+    const extra: string[] = [];
+    if (sort === "score") {
+      extra.push("order:score");
+      if (window && window !== "all") {
+        const since = new Date(Date.now() - WINDOW_DAYS[window] * 86_400_000).toISOString().slice(0, 10);
+        extra.push(`date:>=${since}`);
+      }
+    }
+    if (beforeId) extra.push(`id:<${beforeId}`);
+    checkTagLimit(yandere, tags, extra);
+    const posts = await yandereRequest([...tags, ...extra], beforeId ? 1 : page, limit);
+    return {
+      posts: posts.map(yanderePost).filter((p): p is BooruPost => !!p),
+      hasMore: posts.length >= limit,
+      lastId: lowestId(posts.map((p) => p.id)),
+    };
+  },
+  async getPost(id) {
+    const posts = await yandereRequest([`id:${id}`], 1, 1);
+    return posts[0] ? yanderePost(posts[0]) : undefined;
+  },
+};
+
 export const SITES: Site[] = [
   dapiSite("rule34xxx", "rule34.xxx", "https://api.rule34.xxx", ["gif", "-video"], {
     maxBatch: 1000,
@@ -547,6 +626,7 @@ export const SITES: Site[] = [
   paheal,
   // TBIB needs no key; its JSON leaves out file links and dates, so it's read as XML.
   dapiSite("tbib", "TBIB", "https://tbib.org", ["gif", "-video"], { maxBatch: 1000, xml: true }),
+  yandere,
 ];
 
 export function getSite(id: string): Site {

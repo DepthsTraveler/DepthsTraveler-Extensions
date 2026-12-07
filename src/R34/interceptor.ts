@@ -14,9 +14,10 @@ const IMAGE_HOSTS: [RegExp, string][] = [
   [/(^|\.)rule34\.xxx$/i, "https://rule34.xxx/"],
   [/(^|\.)paheal(-cdn)?\.net$/i, "https://rule34.paheal.net/"],
   [/(^|\.)tbib\.org$/i, "https://tbib.org/"],
+  [/(^|\.)yande\.re$/i, "https://yande.re/"],
 ];
 
-const API_PATHS = /(\/posts(\/\d+)?\.json|page=dapi|\/api\/danbooru\/)/i;
+const API_PATHS = /(\/posts?(\/\d+)?\.json|\/pools(\/\d+)?\.json|page=dapi|\/api\/danbooru\/)/i;
 
 export const USER_AGENT = "R34-Paperback/1.0 (by DepthsTraveler on GitHub)";
 
