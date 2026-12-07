@@ -1,12 +1,5 @@
 import type { BooruPost } from "./models";
 
-const EXCLUDED_TAGS = new Set([
-]);
-
-/** Tags most likely to match, sent as exclusions where a site's tag limit allows. */
-export const SERVER_EXCLUSIONS = [
-];
-
 function normalize(tag: string): string {
   return tag.trim().toLowerCase().replace(/^-/, "").replace(/\s+/g, "_");
 }
