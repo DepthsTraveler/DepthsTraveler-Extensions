@@ -35,6 +35,7 @@ import {
   getSharpCovers,
   getLanguage,
   getRowNames,
+  setSiteChecker,
   getUseOriginals,
   MultpornSettingsForm,
   type RowKind,
@@ -784,3 +785,45 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
 }
 
 export const Multporn = new MultpornExtension();
+
+/** Settings' Check site: the New list, then one comic's pages. */
+setSiteChecker(async () => {
+  const withTimeout = <T,>(work: Promise<T>) =>
+    Promise.race([
+      work,
+      Application.sleep(20).then(() => {
+        throw new Error("timeout");
+      }),
+    ]);
+  const explain = (e: unknown) => {
+    if (e instanceof CloudflareError) return "Cloudflare check needed";
+    const message = (e as Error).message ?? "";
+    return /timeout/i.test(message) ? "Not responding" : `Error: ${message.slice(0, 60)}`;
+  };
+  let first: string | undefined;
+  let list: string;
+  try {
+    const result = await withTimeout(Multporn.getDiscoverSectionItems({ id: "new" } as DiscoverSection, undefined));
+    first = (result.items[0] as { mangaId?: string } | undefined)?.mangaId;
+    list = result.items.length ? `Working (${result.items.length} comics)` : "No comics came back";
+  } catch (e) {
+    list = explain(e);
+  }
+  let pages = "Not checked";
+  if (first) {
+    try {
+      const manga = await withTimeout(Multporn.getMangaDetails(first));
+      const chapters = await withTimeout(Multporn.getChapters(manga));
+      const chapter = chapters[0];
+      const details = chapter ? await withTimeout(Multporn.getChapterDetails(chapter)) : undefined;
+      const count = details && "pages" in details ? details.pages.length : 0;
+      pages = count ? `Working (${count} pages)` : "No pages came back";
+    } catch (e) {
+      pages = explain(e);
+    }
+  }
+  return [
+    { name: "New list", status: list },
+    { name: "Comic pages", status: pages },
+  ];
+});

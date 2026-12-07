@@ -1,4 +1,4 @@
-import { Form, InputRow, Section, SelectRow, ToggleRow } from "@paperback/types";
+import { ButtonRow, Form, InputRow, LabelRow, type ListSectionElement, Section, SelectRow, ToggleRow } from "@paperback/types";
 import { LANGUAGES } from "./language";
 import { PAGES_OPTIONS, RATING_OPTIONS, STATUS_OPTIONS } from "./filterOptions";
 
@@ -73,7 +73,81 @@ export function getUseOriginals(): boolean {
   return (Application.getState(ORIGINAL_KEY) as boolean | undefined) ?? false;
 }
 
+/** Orders a custom row can use, as written after its name: "oral (views)". */
+const ROW_ORDERS = [
+  { id: "newest", title: "Newest" },
+  { id: "oldest", title: "Oldest" },
+  { id: "title", title: "A to Z" },
+  { id: "views", title: "Most viewed" },
+  { id: "rating", title: "Top rated" },
+];
+const ROW_KINDS: { id: RowKind; title: string }[] = [
+  { id: "tag", title: "Tag" },
+  { id: "series", title: "Series" },
+  { id: "character", title: "Character" },
+  { id: "artist", title: "Artist" },
+];
+
+/** The site check lives in main.ts; it registers itself here. */
+let siteChecker: (() => Promise<{ name: string; status: string }[]>) | undefined;
+export function setSiteChecker(fn: () => Promise<{ name: string; status: string }[]>): void {
+  siteChecker = fn;
+}
+
+const BACKUP_PREFIX = "MULTPORN-BACKUP:";
+/** Every setting. The comic cache is saved data, not a setting, and stays out. */
+const BACKUP_KEYS = [
+  HIDDEN_TAGS_KEY,
+  ORIGINAL_KEY,
+  LANGUAGE_KEY,
+  BUILTIN_ROWS_KEY,
+  ...Object.values(ROW_KEYS),
+  HIDDEN_ARTISTS_KEY,
+  HIDDEN_SERIES_KEY,
+  SHARP_COVERS_KEY,
+  DEFAULT_FILTERS_KEY,
+];
+
+function makeBackup(): string {
+  const settings: Record<string, unknown> = {};
+  for (const key of BACKUP_KEYS) {
+    const value = Application.getState(key);
+    if (value !== undefined && value !== null) settings[key] = value;
+  }
+  return BACKUP_PREFIX + JSON.stringify({ v: 1, settings });
+}
+
+/** Applies a backup code; returns how many settings it set. */
+function restoreBackup(code: string): number {
+  const text = code.trim();
+  if (!text.startsWith(BACKUP_PREFIX)) {
+    throw new Error("That isn't a Multporn backup code. It should start with MULTPORN-BACKUP:");
+  }
+  let data: { settings?: Record<string, unknown> };
+  try {
+    data = JSON.parse(text.slice(BACKUP_PREFIX.length));
+  } catch {
+    throw new Error("The backup code is cut off or changed. Copy the whole code and try again.");
+  }
+  let count = 0;
+  for (const [key, value] of Object.entries(data.settings ?? {})) {
+    if (!BACKUP_KEYS.includes(key)) continue;
+    Application.setState(value as never, key);
+    count++;
+  }
+  return count;
+}
+
 export class MultpornSettingsForm extends Form {
+  private newRowKind: RowKind = "tag";
+  private newRowOrder = "newest";
+  private newRowName = "";
+  private rowMessage: string | undefined;
+  private siteStatus: { name: string; status: string }[] | undefined;
+  private backupCode = "";
+  private restoreText = "";
+  private backupMessage: string | undefined;
+
   override getSections() {
     return [
       Section(
@@ -191,6 +265,7 @@ export class MultpornSettingsForm extends Form {
           }),
         ],
       ),
+      this.rowBuilderSection(),
       Section(
         {
           id: "hidden",
@@ -215,7 +290,205 @@ export class MultpornSettingsForm extends Form {
           }),
         ],
       ),
+      this.statusSection(),
+      this.backupSection(),
     ];
+  }
+
+  // Row builder ------------------------------------------------------------
+
+  private rowBuilderSection(): ListSectionElement {
+    const current = ROW_KINDS.flatMap((kind) =>
+      getRowNames(kind.id).map((text) => ({ id: `${kind.id}|${text}`, title: `${kind.title}: ${text}` })),
+    );
+    return Section(
+      {
+        id: "row-builder",
+        header: "Add a Home Row",
+        footer:
+          this.rowMessage ??
+          "Pick what the row follows and its order, type the name, then tap Add row. Names can be partial, like in search; for tags, join with + and leave one out with -: oral + big tits - futanari. Uncheck a row under Current rows to remove it.",
+      },
+      [
+        SelectRow("row-kind", {
+          title: "Row of",
+          value: [this.newRowKind],
+          options: ROW_KINDS,
+          minItemCount: 1,
+          maxItemCount: 1,
+          onValueChange: Application.Selector(this as MultpornSettingsForm, "onRowKind"),
+        }),
+        SelectRow("row-order", {
+          title: "Order",
+          value: [this.newRowOrder],
+          options: ROW_ORDERS,
+          minItemCount: 1,
+          maxItemCount: 1,
+          onValueChange: Application.Selector(this as MultpornSettingsForm, "onRowOrder"),
+        }),
+        InputRow("row-name", {
+          title: "Name",
+          value: this.newRowName,
+          onValueChange: Application.Selector(this as MultpornSettingsForm, "onRowName"),
+        }),
+        ButtonRow("row-add", {
+          title: "Add row",
+          onSelect: Application.Selector(this as MultpornSettingsForm, "onRowAdd"),
+        }),
+        ...(current.length
+          ? [
+              SelectRow("row-current", {
+                title: "Current rows",
+                value: current.map((r) => r.id),
+                options: current,
+                minItemCount: 0,
+                maxItemCount: current.length,
+                onValueChange: Application.Selector(this as MultpornSettingsForm, "onRowsKept"),
+              }),
+            ]
+          : []),
+      ],
+    );
+  }
+
+  async onRowKind(value: string[]): Promise<void> {
+    this.newRowKind = (value[0] as RowKind) ?? "tag";
+    this.reloadForm();
+  }
+
+  async onRowOrder(value: string[]): Promise<void> {
+    this.newRowOrder = value[0] ?? "newest";
+    this.reloadForm();
+  }
+
+  async onRowName(value: string): Promise<void> {
+    this.newRowName = value;
+  }
+
+  async onRowAdd(): Promise<void> {
+    // Commas separate rows, as in the typed lists: each name becomes a row.
+    // Brackets hold the order, so they can't be in a name.
+    const names = this.newRowName
+      .split(",")
+      .map((n) => n.replace(/[()]/g, " ").replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    const kindTitle = ROW_KINDS.find((k) => k.id === this.newRowKind)?.title ?? "Tag";
+    if (!names.length) {
+      this.rowMessage = "Type a name first.";
+      this.reloadForm();
+      return;
+    }
+    const rows = getRowNames(this.newRowKind);
+    const added: string[] = [];
+    const skipped: string[] = [];
+    for (const name of names) {
+      const row = this.newRowOrder === "newest" ? name : `${name} (${this.newRowOrder})`;
+      if ([...rows, ...added].some((r) => r.toLowerCase() === row.toLowerCase())) skipped.push(row);
+      else added.push(row);
+    }
+    if (added.length) Application.setState([...rows, ...added].join(", "), ROW_KEYS[this.newRowKind]);
+    this.rowMessage = [
+      added.length ? `Added ${added.map((r) => `${kindTitle}: ${r}`).join(", ")}. New rows show on the home page next time it loads.` : "",
+      skipped.length ? `Already rows: ${skipped.join(", ")}.` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    if (added.length) this.newRowName = "";
+    this.reloadForm();
+  }
+
+  async onRowsKept(value: string[]): Promise<void> {
+    for (const kind of ROW_KINDS) {
+      const kept = value.filter((v) => v.startsWith(`${kind.id}|`)).map((v) => v.slice(kind.id.length + 1));
+      Application.setState(kept.join(", "), ROW_KEYS[kind.id]);
+    }
+    this.rowMessage = undefined;
+    this.reloadForm();
+  }
+
+  // Site check -------------------------------------------------------------
+
+  private statusSection(): ListSectionElement {
+    return Section(
+      {
+        id: "status",
+        header: "Site Status",
+        footer: this.siteStatus
+          ? "Checked just now. A Cloudflare check means multporn.net wants you to prove you're a person: open any comic and Paperback shows the check."
+          : "Loads the New list and one comic's pages to see whether multporn.net is working.",
+      },
+      [
+        ButtonRow("status-check", {
+          title: this.siteStatus ? "Check again" : "Check site",
+          onSelect: Application.Selector(this as MultpornSettingsForm, "onCheckSite"),
+        }),
+        ...(this.siteStatus ?? []).map((row, i) => LabelRow(`status-${i}`, { title: row.name, value: row.status })),
+      ],
+    );
+  }
+
+  async onCheckSite(): Promise<void> {
+    this.siteStatus = siteChecker ? await siteChecker() : [];
+    this.reloadForm();
+  }
+
+  // Backup -----------------------------------------------------------------
+
+  private backupSection(): ListSectionElement {
+    return Section(
+      {
+        id: "backup",
+        header: "Backup",
+        footer:
+          this.backupMessage ??
+          "Make backup code puts your settings (language, rows, hidden tags, artists and series, filters, cover and image options) in the Code box as text: select it and copy it somewhere safe. To restore, paste a code into Restore from and tap Restore.",
+      },
+      [
+        ButtonRow("backup-make", {
+          title: "Make backup code",
+          onSelect: Application.Selector(this as MultpornSettingsForm, "onBackupMake"),
+        }),
+        InputRow("backup-code", {
+          title: "Code",
+          value: this.backupCode,
+          onValueChange: Application.Selector(this as MultpornSettingsForm, "onBackupCodeEdit"),
+        }),
+        InputRow("backup-restore", {
+          title: "Restore from",
+          value: this.restoreText,
+          onValueChange: Application.Selector(this as MultpornSettingsForm, "onRestoreText"),
+        }),
+        ButtonRow("backup-apply", {
+          title: "Restore",
+          onSelect: Application.Selector(this as MultpornSettingsForm, "onRestore"),
+        }),
+      ],
+    );
+  }
+
+  async onBackupMake(): Promise<void> {
+    this.backupCode = makeBackup();
+    this.backupMessage = "Code made. Select the Code box text and copy it.";
+    this.reloadForm();
+  }
+
+  async onBackupCodeEdit(value: string): Promise<void> {
+    this.backupCode = value;
+  }
+
+  async onRestoreText(value: string): Promise<void> {
+    this.restoreText = value;
+  }
+
+  async onRestore(): Promise<void> {
+    try {
+      const count = restoreBackup(this.restoreText);
+      this.backupMessage = `Restored ${count} setting${count === 1 ? "" : "s"}.`;
+      this.restoreText = "";
+    } catch (e) {
+      this.backupMessage = (e as Error).message;
+    }
+    this.reloadForm();
   }
 
   async onOriginalsChange(value: boolean): Promise<void> {
