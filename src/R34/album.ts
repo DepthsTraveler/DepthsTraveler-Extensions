@@ -1,4 +1,5 @@
 import type { BooruPost } from "./models";
+import { registerAlbum, setAlbumClearer } from "./savedData";
 import { getAlbumPosts } from "./settings";
 import { getSite, type Site, type SortOrder } from "./sites";
 
@@ -33,6 +34,8 @@ interface AlbumIndex {
   gap?: { from: number; until: number };
   /** Per month: posts loaded and how many saved chunks hold them. */
   months: Record<string, { count: number; chunks: number }>;
+  /** The album filters in use when it was filled; a change starts it over. */
+  filter?: string;
 }
 
 /** A post in a saved month: [post ID, file URL]. */
@@ -144,6 +147,17 @@ class AlbumStore {
     }
   }
 
+  /** Deletes the album's saved posts and index. */
+  clear(): void {
+    for (const [month, m] of Object.entries(this.index?.months ?? {})) {
+      for (let i = 0; i < m.chunks; i++) Application.setState(null, chunkKey(this.mangaId, month, i));
+    }
+    Application.setState(null, indexKey(this.mangaId));
+    this.index = undefined;
+    this.loaded.clear();
+    this.dirty.clear();
+  }
+
   month(month: string): SavedPost[] {
     let posts = this.loaded.get(month);
     if (!posts) {
@@ -203,6 +217,7 @@ export async function syncAlbum(
   mangaId: string,
   album: Album,
   visible: (posts: BooruPost[]) => BooruPost[],
+  filterKey = "",
 ): Promise<AlbumMonth[]> {
   // Each request gets as many posts as the site allows; the setting caps
   // how many posts one refresh loads.
@@ -216,8 +231,11 @@ export async function syncAlbum(
   };
 
   const store = new AlbumStore(mangaId);
+  // Album filters changed since it was filled: start over.
+  if (store.index && (store.index.filter ?? "") !== filterKey) store.clear();
   let index = store.index;
   if (!index) {
+    registerAlbum(mangaId);
     const first = await fetch();
     const ids = first.posts.map((p) => Number(p.id)).filter(Number.isFinite);
     index = {
@@ -226,6 +244,7 @@ export async function syncAlbum(
       oldest: first.lastId ?? 0,
       done: !first.hasMore || !first.lastId,
       months: {},
+      filter: filterKey,
     };
     store.index = index;
     addPosts(store, visible(first.posts), () => true);
@@ -317,3 +336,5 @@ const MONTH_NAMES = [
 export function formatMonth(month: AlbumMonth): string {
   return `${MONTH_NAMES[month.monthNumber - 1] ?? "?"} ${month.year}`;
 }
+
+setAlbumClearer((mangaId) => new AlbumStore(mangaId).clear());

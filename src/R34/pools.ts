@@ -83,19 +83,25 @@ export function parsePoolId(mangaId: string): { site: PoolSite; id: number } {
 }
 
 /** Series pools whose name contains the text, most recently updated first; all of them with no text. */
-export async function searchPools(site: PoolSite, text: string, page: number): Promise<{ pools: Pool[]; hasMore: boolean }> {
+export async function searchPools(
+  site: PoolSite,
+  text: string,
+  page: number,
+  sort: string = "updated",
+): Promise<{ pools: Pool[]; hasMore: boolean }> {
   if (site === "yandere") {
     // yande.re: newest-updated first, 20 a page; its pools are mostly scanned
-    // art books and magazines.
+    // art books and magazines. It can sort by name but not by page count.
     const query = text.trim() ? `&query=${encodeURIComponent(text.trim().replace(/\s+/g, "_"))}` : "";
-    const { body } = await get(`${BASE.yandere}/pool.json?page=${page}${query}`);
+    const order = sort === "name" ? "&order=name" : "";
+    const { body } = await get(`${BASE.yandere}/pool.json?page=${page}${query}${order}`);
     const json = parseJson<PoolJson[]>(body, "yande.re") ?? [];
     const list = Array.isArray(json) ? json : [];
     return { pools: list.filter((p) => p.post_count > 0).map((p) => toPool(site, p)), hasMore: list.length >= POOLS_PER_PAGE };
   }
   const params = new URLSearchParamsLite();
   params.set("search[category]", "series");
-  params.set("search[order]", "updated_at");
+  params.set("search[order]", sort === "pages" ? "post_count" : sort === "name" ? "name" : "updated_at");
   if (text.trim()) params.set("search[name_matches]", `*${text.trim().replace(/\s+/g, "_")}*`);
   params.set("limit", String(POOLS_PER_PAGE));
   params.set("page", String(page));

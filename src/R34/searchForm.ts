@@ -1,15 +1,16 @@
 import { AdvancedSearchForm, ContentRating, Section, SelectRow, type JSONObject } from "@paperback/types";
-import { RATING_OPTIONS, SCORE_OPTIONS } from "./filterOptions";
+import { POOL_SORT_OPTIONS, RATING_OPTIONS, SCORE_OPTIONS } from "./filterOptions";
 import type { BooruPost } from "./models";
 import { getDefaultFilters } from "./settings";
 
 export interface R34SearchMeta extends JSONObject {
   minScore: string;
   rating: string;
+  poolSort: string;
 }
 
 export function defaultSearch(): R34SearchMeta {
-  return { ...getDefaultFilters() };
+  return { ...getDefaultFilters(), poolSort: "updated" };
 }
 
 /** True when a post passes the search filters. */
@@ -33,12 +34,19 @@ export function passesFilters(meta: R34SearchMeta | undefined, post: BooruPost):
 export class R34SearchForm extends AdvancedSearchForm {
   private minScore: string;
   private rating: string;
+  private poolSort: string;
 
   constructor(meta?: R34SearchMeta) {
     super();
     const start = meta ?? defaultSearch();
     this.minScore = start.minScore;
     this.rating = start.rating;
+    this.poolSort = start.poolSort ?? "updated";
+  }
+
+  async updatePoolSort(value: string[]): Promise<void> {
+    this.poolSort = value[0] ?? "updated";
+    this.reloadForm();
   }
 
   async updateScore(value: string[]): Promise<void> {
@@ -52,7 +60,7 @@ export class R34SearchForm extends AdvancedSearchForm {
   }
 
   getSearchQueryMetadata() {
-    return { search: { minScore: this.minScore, rating: this.rating } satisfies R34SearchMeta };
+    return { search: { minScore: this.minScore, rating: this.rating, poolSort: this.poolSort } satisfies R34SearchMeta };
   }
 
   override getSections() {
@@ -75,6 +83,19 @@ export class R34SearchForm extends AdvancedSearchForm {
             minItemCount: 1,
             maxItemCount: 1,
             onValueChange: Application.Selector<R34SearchForm, (value: string[]) => Promise<void>>(this, "updateRating"),
+          }),
+        ],
+      ),
+      Section(
+        { id: "pools", header: "Pools", footer: "Order for the Pools searches. yande.re can't sort by pages, so Most pages shows its recently updated pools." },
+        [
+          SelectRow("pool-sort", {
+            title: "Order",
+            value: [this.poolSort],
+            options: POOL_SORT_OPTIONS,
+            minItemCount: 1,
+            maxItemCount: 1,
+            onValueChange: Application.Selector<R34SearchForm, (value: string[]) => Promise<void>>(this, "updatePoolSort"),
           }),
         ],
       ),

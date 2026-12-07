@@ -17,3 +17,10 @@ export const RATING_OPTIONS = [
   { id: "safe", title: "Safe only" },
   { id: "not-explicit", title: "Safe and questionable" },
 ];
+
+/** How pool searches are ordered. yande.re can't sort by page count. */
+export const POOL_SORT_OPTIONS = [
+  { id: "updated", title: "Recently updated" },
+  { id: "pages", title: "Most pages" },
+  { id: "name", title: "A to Z" },
+];

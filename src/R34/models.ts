@@ -21,6 +21,14 @@ export interface BooruPost {
   isGif: boolean;
   /** Upload time in ms since 1970, when the site gives one. */
   createdAt?: number;
+  /** The file's MD5, the same on every site that has it: used to drop duplicates. */
+  md5?: string;
+  /** Set when this post is a variant of another (clothed/nude, censored/uncensored...). */
+  parentId?: string;
+  /** True when other posts are variants of this one. */
+  hasChildren?: boolean;
+  /** e621 lists the variant IDs directly. */
+  childIds?: string[];
 }
 
 export interface PostPage {

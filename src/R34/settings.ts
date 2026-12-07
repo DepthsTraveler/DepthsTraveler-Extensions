@@ -1,5 +1,16 @@
-import { Form, InputRow, LabelRow, Section, SelectRow, StepperRow, ToggleRow, type ListSectionElement } from "@paperback/types";
+import {
+  ButtonRow,
+  Form,
+  InputRow,
+  LabelRow,
+  Section,
+  SelectRow,
+  StepperRow,
+  ToggleRow,
+  type ListSectionElement,
+} from "@paperback/types";
 import { RATING_OPTIONS, SCORE_OPTIONS } from "./filterOptions";
+import { clearSavedData } from "./savedData";
 import type { SiteId } from "./models";
 
 const HOME_SITES_KEY = "r34_home_sites";
@@ -10,6 +21,18 @@ const HOME_SORTS_KEY = "r34_home_sorts";
 const HIDDEN_ARTISTS_KEY = "r34_hidden_artists";
 const HIDDEN_SERIES_KEY = "r34_hidden_series";
 const SHARP_KEY = "r34_sharp_thumbnails";
+const HIDE_VARIANTS_KEY = "r34_hide_variants";
+const ALBUM_FILTERS_KEY = "r34_album_filters";
+
+/** Show only a picture's main version; its variants open as extra pages. On by default. */
+export function getHideVariants(): boolean {
+  return (Application.getState(HIDE_VARIANTS_KEY) as boolean | undefined) ?? true;
+}
+
+/** Albums keep only posts that pass the default search filters. */
+export function getAlbumFilters(): boolean {
+  return (Application.getState(ALBUM_FILTERS_KEY) as boolean | undefined) ?? false;
+}
 const DEFAULT_FILTERS_KEY = "r34_default_filters";
 
 export const BUILTIN_SORTS = [
@@ -123,6 +146,8 @@ export function getAlbumPosts(): number {
 }
 
 export class R34SettingsForm extends Form {
+  private resetDone = false;
+
   override getSections(): ListSectionElement[] {
     return [
       Section(
@@ -165,6 +190,20 @@ export class R34SettingsForm extends Form {
       ),
       Section(
         {
+          id: "variants",
+          header: "Variants",
+          footer: "Artists often post several versions of one picture (clothed and nude, censored and uncensored, with and without text). With this on, rows and searches show only the main version, and opening it shows the other versions as extra pages. rule34.paheal.net doesn't link versions.",
+        },
+        [
+          ToggleRow("hide-variants", {
+            title: "Show variants as pages",
+            value: getHideVariants(),
+            onValueChange: Application.Selector(this as R34SettingsForm, "onHideVariantsChange"),
+          }),
+        ],
+      ),
+      Section(
+        {
           id: "thumbnails",
           header: "Thumbnails",
           footer: "Sharper thumbnails load each post's mid-size image (about 850 pixels) instead of the small preview. Slower on cellular. rule34.paheal.net has no mid-size image and keeps its preview.",
@@ -181,7 +220,7 @@ export class R34SettingsForm extends Form {
         {
           id: "default-filters",
           header: "Default Search Filters",
-          footer: "Every search starts with these. You can still change them in Filters for one search.",
+          footer: "Every search starts with these. You can still change them in Filters for one search. With Albums use these on, albums keep only posts that pass them; changing them starts each album over on its next refresh.",
         },
         [
           SelectRow("default-score", {
@@ -199,6 +238,11 @@ export class R34SettingsForm extends Form {
             minItemCount: 1,
             maxItemCount: 1,
             onValueChange: Application.Selector(this as R34SettingsForm, "onDefaultRatingChange"),
+          }),
+          ToggleRow("album-filters", {
+            title: "Albums use these",
+            value: getAlbumFilters(),
+            onValueChange: Application.Selector(this as R34SettingsForm, "onAlbumFiltersChange"),
           }),
         ],
       ),
@@ -260,6 +304,21 @@ export class R34SettingsForm extends Form {
           subtitle: "Paperback can only show images, so video posts don't appear.",
         }),
       ]),
+      Section(
+        {
+          id: "reset",
+          header: "Saved Data",
+          footer: this.resetDone
+            ? "Cleared. Albums start over on their next refresh, and yande.re's tag list downloads again the next time it's needed."
+            : "Clears what the extension has saved to work faster: pool checks, yande.re's tag list, Popular time-window markers and album progress. Your settings and API keys stay.",
+        },
+        [
+          ButtonRow("reset", {
+            title: "Clear saved data",
+            onSelect: Application.Selector(this as R34SettingsForm, "onReset"),
+          }),
+        ],
+      ),
     ];
   }
 
@@ -293,6 +352,20 @@ export class R34SettingsForm extends Form {
 
   async onAlbumPostsChange(value: number): Promise<void> {
     Application.setState(value, ALBUM_POSTS_KEY);
+    this.reloadForm();
+  }
+
+  async onHideVariantsChange(value: boolean): Promise<void> {
+    Application.setState(value, HIDE_VARIANTS_KEY);
+  }
+
+  async onAlbumFiltersChange(value: boolean): Promise<void> {
+    Application.setState(value, ALBUM_FILTERS_KEY);
+  }
+
+  async onReset(): Promise<void> {
+    clearSavedData();
+    this.resetDone = true;
     this.reloadForm();
   }
 

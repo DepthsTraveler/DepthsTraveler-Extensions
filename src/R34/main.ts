@@ -51,6 +51,9 @@ import {
   getHiddenTagsText,
   getHomeRows,
   getHomeSites,
+  getAlbumFilters,
+  getDefaultFilters,
+  getHideVariants,
   getHomeSorts,
   getPopularWindow,
   getSharpThumbnails,
@@ -181,6 +184,12 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     return parseTagList([getHiddenTagsText(), getHiddenArtistsText(), getHiddenSeriesText()].join(" "));
   }
 
+  /** Rows and searches: also hides variants when "Show variants as pages" is on. */
+  private listVisible(posts: BooruPost[]): BooruPost[] {
+    const shown = this.visible(posts);
+    return getHideVariants() ? shown.filter((post) => !post.parentId) : shown;
+  }
+
   private visible(posts: BooruPost[]): BooruPost[] {
     const hidden = this.hiddenTags();
     return posts.filter((post) => isAllowed(post, hidden));
@@ -258,7 +267,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     const page = metadata?.page ?? 1;
     const result = await site.search(tags, page, sort, undefined, undefined, sort === "score" ? getPopularWindow() : undefined);
     return {
-      items: this.visible(result.posts).map((post) => ({
+      items: this.listVisible(result.posts).map((post) => ({
         type: "simpleCarouselItem",
         mangaId: encodeId(post),
         imageUrl: thumb(post),
@@ -296,7 +305,8 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     if (searchAsksForExcluded(tags)) return { items: [] };
     if (rowSort === "pools") {
       const page = metadata?.page ?? 1;
-      const { items, hasMore } = await this.poolList(siteId as PoolSite, tags.join(" "), page);
+      const poolSort = (query.metadata?.search ?? defaultSearch()).poolSort ?? "updated";
+      const { items, hasMore } = await this.poolList(siteId as PoolSite, tags.join(" "), page, poolSort);
       return { items, metadata: hasMore ? { page: page + 1 } : undefined };
     }
     const sort = rowSort;
@@ -311,7 +321,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     let firstVisible: BooruPost | undefined;
     for (let read = 0; read < MAX_FILL_PAGES && next !== undefined; read++) {
       const result = await site.search(tags, next, sort);
-      const visible = this.visible(result.posts);
+      const visible = this.listVisible(result.posts);
       firstVisible ??= visible[0];
       posts.push(...visible.filter((post) => passesFilters(filters, post)));
       next = result.hasMore ? next + 1 : undefined;
@@ -360,9 +370,18 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
         }
       }),
     );
+    // The same picture is often on several sites: keep the first copy (sites
+    // in the order the menu lists them) by its MD5.
+    const seen = new Set<string>();
     const items: SearchResultItem[] = results.flatMap(({ site, result }) =>
-      this.visible(result.posts)
+      this.listVisible(result.posts)
         .filter((post) => passesFilters(filters, post))
+        .filter((post) => {
+          if (!post.md5) return true;
+          if (seen.has(post.md5)) return false;
+          seen.add(post.md5);
+          return true;
+        })
         .map((post) => ({
           mangaId: encodeId(post),
           imageUrl: thumb(post),
@@ -384,9 +403,10 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     site: PoolSite,
     text: string,
     page: number,
+    sort = "updated",
   ): Promise<{ items: SearchResultItem[]; hasMore: boolean }> {
     if (searchAsksForExcluded(text.split(/[\s_]+/))) return { items: [], hasMore: false };
-    const { pools, hasMore } = await searchPools(site, text, page);
+    const { pools, hasMore } = await searchPools(site, text, page, sort);
     const named = pools.filter((pool) => !searchAsksForExcluded(pool.name.toLowerCase().split(/[^a-z0-9]+/)));
     const hidden = this.hiddenTags();
     const preview = await poolPreview(site, named, hidden);
@@ -512,7 +532,15 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
   private async albumChapters(sourceManga: SourceManga): Promise<Chapter[]> {
     const album = parseAlbumId(sourceManga.mangaId);
     if (searchAsksForExcluded(album.tags)) return [];
-    const months = await syncAlbum(sourceManga.mangaId, album, (p) => this.visible(p));
+    // "Albums use these" applies the default search filters to albums.
+    const filters = getAlbumFilters() ? { ...getDefaultFilters(), poolSort: "updated" } : undefined;
+    const filterKey = filters ? `${filters.minScore}|${filters.rating}` : "";
+    const months = await syncAlbum(
+      sourceManga.mangaId,
+      album,
+      (p) => this.visible(p).filter((post) => passesFilters(filters, post)),
+      filterKey,
+    );
     // Volume = year and chapter = month, so numbers stay the same as older
     // months fill in below them.
     return months.map((m) => ({
@@ -579,22 +607,35 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     if (isPoolId(sourceManga.mangaId)) return this.poolChapters(sourceManga);
     if (isAlbumId(sourceManga.mangaId)) return this.albumChapters(sourceManga);
     const { postId } = decodeId(sourceManga.mangaId);
+    const variants = await this.variantsOf(sourceManga.mangaId);
     return [
       {
         chapterId: postId,
         sourceManga,
-        title: "Image",
+        title: variants.length ? `Image + ${variants.length} variant${variants.length === 1 ? "" : "s"}` : "Image",
         chapNum: 1,
         langCode: "en",
       },
     ];
   }
 
+  /** A post's other versions that pass the filter and hidden tags (none on paheal). */
+  private async variantsOf(mangaId: string): Promise<BooruPost[]> {
+    const { site, post } = await this.loadPost(mangaId);
+    if (!post.hasChildren || !site.variants) return [];
+    try {
+      return this.visible(await site.variants(post)).sort((a, b) => Number(a.id) - Number(b.id));
+    } catch {
+      return [];
+    }
+  }
+
   async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
     if (isPoolId(chapter.sourceManga.mangaId)) return this.poolChapterDetails(chapter);
     if (isAlbumId(chapter.sourceManga.mangaId)) return this.albumChapterDetails(chapter);
     const { post } = await this.loadPost(chapter.sourceManga.mangaId);
-    return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages: [post.fileUrl] };
+    const variants = await this.variantsOf(chapter.sourceManga.mangaId);
+    return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages: [post.fileUrl, ...variants.map((v) => v.fileUrl)] };
   }
 
   // Settings ----------------------------------------------------------------------

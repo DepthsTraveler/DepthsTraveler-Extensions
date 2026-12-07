@@ -1,4 +1,5 @@
 import { ContentRating, type Request } from "@paperback/types";
+import { registerKey } from "./savedData";
 import { classifyYandere, ensureYandereTags } from "./yandereTags";
 import * as cheerio from "cheerio";
 import { SERVER_EXCLUSIONS } from "./filter";
@@ -37,6 +38,8 @@ export interface Site {
     limit?: number,
     window?: PopularWindow,
   ): Promise<PostPage>;
+  /** A post's variants (children), not counting the post itself. */
+  variants?(post: BooruPost): Promise<BooruPost[]>;
   /** Most posts one request returns; albums fetch this many at a time. */
   maxBatch: number;
   /** Seconds to wait between album requests, for sites that ask for a rate limit. */
@@ -82,6 +85,16 @@ function checkTagLimit(site: Site, tags: string[], extra: string[]): void {
       `${site.name} allows ${room} search tag${room === 1 ? "" : "s"}${extra.length ? " with this sort" : ""}. Remove some tags and try again.`,
     );
   }
+}
+
+/** The MD5 in a file's name, which all these sites use. */
+function md5Of(url: string | undefined, given?: string | null): string | undefined {
+  return (given || url?.match(/([0-9a-f]{32})/i)?.[1] || "").toLowerCase() || undefined;
+}
+
+function idOrUndefined(value: unknown): string | undefined {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? String(n) : undefined;
 }
 
 function isImage(url: string | null | undefined): url is string {
@@ -159,6 +172,10 @@ export interface DapiPost {
   rating?: string;
   score?: number | string | null;
   created_at?: string;
+  md5?: string;
+  hash?: string;
+  parent_id?: string | number | null;
+  has_children?: string | boolean;
 }
 
 function dapiPost(site: SiteId, post: DapiPost): BooruPost | undefined {
@@ -177,6 +194,9 @@ function dapiPost(site: SiteId, post: DapiPost): BooruPost | undefined {
     rating: ratingFromLetter(post.rating),
     isGif: GIF_FILE.test(post.file_url),
     createdAt: parseDate(post.created_at),
+    md5: md5Of(post.file_url, post.md5 ?? post.hash),
+    parentId: idOrUndefined(post.parent_id),
+    hasChildren: post.has_children === true || post.has_children === "true",
   };
 }
 
@@ -241,6 +261,10 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
       const posts = await dapiRequest(`id=${encodeURIComponent(postId)}`);
       return posts[0] ? dapiPost(id, posts[0]) : undefined;
     },
+    async variants(post) {
+      const posts = await dapiRequest(`limit=100&pid=0&tags=${encodeURIComponent(`parent:${post.id}`)}`);
+      return posts.map((p) => dapiPost(id, p)).filter((p): p is BooruPost => !!p && p.id !== post.id);
+    },
   };
 
   /**
@@ -273,6 +297,7 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
     }
     if (!b) return undefined;
     Application.setState(b[0], key);
+    registerKey(key);
     return b[0];
   }
 
@@ -322,6 +347,7 @@ export interface E621Post {
   stats?: { score?: { total?: number } };
   rating: string;
   created_at?: string;
+  relationships?: { parent_id?: number | null; children?: number[]; has_children?: boolean };
 }
 
 export function e621Post(post: E621Post): BooruPost | undefined {
@@ -343,6 +369,10 @@ export function e621Post(post: E621Post): BooruPost | undefined {
     rating: ratingFromLetter(post.rating),
     isGif: GIF_FILE.test(fileUrl),
     createdAt: parseDate(post.created_at),
+    md5: md5Of(fileUrl),
+    parentId: idOrUndefined(post.relationships?.parent_id),
+    hasChildren: !!post.relationships?.children?.length || !!post.relationships?.has_children,
+    childIds: post.relationships?.children?.map(String),
   };
 }
 
@@ -387,6 +417,13 @@ const e621: Site = {
     const post = json && "post" in json ? json.post : (json as E621Post | undefined);
     return post?.id ? e621Post(post) : undefined;
   },
+  async variants(post) {
+    const ids = post.childIds ?? [];
+    if (!ids.length) return [];
+    const { body } = await get(`https://e621.net/posts.json?limit=100&tags=${encodeURIComponent(`id:${ids.slice(0, 100).join(",")}`)}`);
+    const json = parseJson<E621Post[] | { posts?: E621Post[] }>(body, "e621");
+    return ((Array.isArray(json) ? json : json?.posts) ?? []).map(e621Post).filter((p): p is BooruPost => !!p);
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -405,6 +442,9 @@ export interface DanbooruPost {
   score?: number;
   rating?: string;
   created_at?: string;
+  md5?: string;
+  parent_id?: number | null;
+  has_children?: boolean;
 }
 
 export function danbooruPost(post: DanbooruPost): BooruPost | undefined {
@@ -423,6 +463,9 @@ export function danbooruPost(post: DanbooruPost): BooruPost | undefined {
     rating: ratingFromLetter(post.rating),
     isGif: GIF_FILE.test(post.file_url),
     createdAt: parseDate(post.created_at),
+    md5: md5Of(post.file_url, post.md5),
+    parentId: idOrUndefined(post.parent_id),
+    hasChildren: !!post.has_children,
   };
 }
 
@@ -467,6 +510,11 @@ const danbooru: Site = {
     const post = parseJson<DanbooruPost>(body, "Danbooru");
     return post ? danbooruPost(post) : undefined;
   },
+  async variants(post) {
+    const { body } = await get(`https://danbooru.donmai.us/posts.json?limit=100&tags=${encodeURIComponent(`parent:${post.id}`)}`);
+    const json = parseJson<DanbooruPost[]>(body, "Danbooru");
+    return (Array.isArray(json) ? json : []).map(danbooruPost).filter((p): p is BooruPost => !!p && p.id !== post.id);
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -497,6 +545,7 @@ function pahealPosts(xml: string): BooruPost[] {
         isGif: GIF_FILE.test(a.file_name ?? ""),
         // Paheal's dates have no time zone; they are UTC.
         createdAt: parseDate(a.date ? `${a.date}Z` : undefined),
+        md5: md5Of(a.file_url, a.md5),
       };
     })
     .filter((p): p is BooruPost => !!p && !!p.id);
@@ -547,6 +596,9 @@ export interface YanderePost {
   sample_url?: string;
   preview_url?: string;
   jpeg_url?: string;
+  md5?: string;
+  parent_id?: number | null;
+  has_children?: boolean;
 }
 
 export function yanderePost(post: YanderePost): BooruPost | undefined {
@@ -566,6 +618,9 @@ export function yanderePost(post: YanderePost): BooruPost | undefined {
     rating: ratingFromLetter(post.rating),
     isGif: GIF_FILE.test(fileUrl),
     createdAt: post.created_at ? post.created_at * 1000 : undefined,
+    md5: md5Of(fileUrl, post.md5),
+    parentId: idOrUndefined(post.parent_id),
+    hasChildren: !!post.has_children,
   };
 }
 
@@ -609,6 +664,10 @@ const yandere: Site = {
   async getPost(id) {
     const posts = await yandereRequest([`id:${id}`], 1, 1);
     return posts[0] ? yanderePost(posts[0]) : undefined;
+  },
+  async variants(post) {
+    const posts = await yandereRequest([`parent:${post.id}`], 1, 100);
+    return posts.map(yanderePost).filter((p): p is BooruPost => !!p && p.id !== post.id);
   },
 };
 

@@ -3,7 +3,7 @@ import { ContentRating, SourceIntents, type ExtensionInfo } from "@paperback/typ
 export default {
   name: "R34",
   description: "Booru image sites from r34.app: rule34.xxx, e621, Danbooru, Gelbooru, rule34.paheal.net, TBIB and yande.re.",
-  version: "1.9.1",
+  version: "2.0.0",
   icon: "icon.png",
   language: "en",
   contentRating: ContentRating.ADULT,
