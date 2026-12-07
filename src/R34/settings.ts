@@ -133,6 +133,82 @@ const HOME_SITES_KNOWN_KEY = "r34_home_sites_known";
 const SITES_BEFORE_KNOWN_KEY: SiteId[] = ["rule34xxx", "e621", "danbooru", "gelbooru", "paheal"];
 /** Saved "known" lists from before yande.re count it as new, so it shows by default. */
 
+/** Orders offered by the row builder, as written in a row: "e621: dragon (score)". */
+const ROW_SORTS = [
+  { id: "new", title: "Latest" },
+  { id: "score", title: "Popular" },
+  { id: "gif", title: "GIFs" },
+  { id: "random", title: "Random" },
+];
+
+/** The site check lives in main.ts (it needs the sites); it registers itself here. */
+let siteChecker: (() => Promise<{ name: string; status: string }[]>) | undefined;
+export function setSiteChecker(fn: () => Promise<{ name: string; status: string }[]>): void {
+  siteChecker = fn;
+}
+
+const BACKUP_PREFIX = "R34-BACKUP:";
+/** Everything a backup holds. Saved data (albums, caches) isn't settings and stays out. */
+const BACKUP_KEYS = [
+  "r34_home_sites",
+  "r34_home_sites_known",
+  "r34_hidden_tags",
+  "r34_hidden_artists",
+  "r34_hidden_series",
+  "r34_album_posts",
+  "r34_home_rows",
+  "r34_home_sorts",
+  "r34_sharp_thumbnails",
+  "r34_hide_variants",
+  "r34_album_filters",
+  "r34_hide_seen",
+  "r34_albums_feed",
+  "r34_album_order",
+  "r34_default_filters",
+  "r34_popular_window",
+];
+const BACKUP_SECURE = ["rule34xxx", "gelbooru"].flatMap((site) => [`r34_${site}_user`, `r34_${site}_key`]);
+
+function makeBackup(withKeys: boolean): string {
+  const settings: Record<string, unknown> = {};
+  for (const key of BACKUP_KEYS) {
+    const value = Application.getState(key);
+    if (value !== undefined && value !== null) settings[key] = value;
+  }
+  const keys: Record<string, string> = {};
+  if (withKeys) {
+    for (const key of BACKUP_SECURE) {
+      const value = Application.getSecureState(key) as string | null;
+      if (value) keys[key] = value;
+    }
+  }
+  return BACKUP_PREFIX + JSON.stringify({ v: 1, settings, ...(withKeys ? { keys } : {}) });
+}
+
+/** Applies a backup code; returns how many settings it set. */
+function restoreBackup(code: string): number {
+  const text = code.trim();
+  if (!text.startsWith(BACKUP_PREFIX)) throw new Error("That isn't an R34 backup code. It should start with R34-BACKUP:");
+  let data: { v?: number; settings?: Record<string, unknown>; keys?: Record<string, unknown> };
+  try {
+    data = JSON.parse(text.slice(BACKUP_PREFIX.length));
+  } catch {
+    throw new Error("The backup code is cut off or changed. Copy the whole code and try again.");
+  }
+  let count = 0;
+  for (const [key, value] of Object.entries(data.settings ?? {})) {
+    if (!BACKUP_KEYS.includes(key)) continue;
+    Application.setState(value as never, key);
+    count++;
+  }
+  for (const [key, value] of Object.entries(data.keys ?? {})) {
+    if (!BACKUP_SECURE.includes(key) || typeof value !== "string") continue;
+    Application.setSecureState(value, key);
+    count++;
+  }
+  return count;
+}
+
 export interface Credentials {
   userId: string;
   apiKey: string;
@@ -171,6 +247,15 @@ export function getAlbumPosts(): number {
 
 export class R34SettingsForm extends Form {
   private resetDone = false;
+  private newRowSite: SiteId = "rule34xxx";
+  private newRowSort = "new";
+  private newRowTags = "";
+  private rowMessage: string | undefined;
+  private siteStatus: { name: string; status: string }[] | undefined;
+  private backupKeys = false;
+  private backupCode = "";
+  private restoreText = "";
+  private backupMessage: string | undefined;
   private rebuildPick: string | undefined;
   private rebuilt: string | undefined;
 
@@ -214,6 +299,7 @@ export class R34SettingsForm extends Form {
           }),
         ],
       ),
+      this.rowBuilderSection(),
       Section(
         {
           id: "variants",
@@ -373,6 +459,8 @@ export class R34SettingsForm extends Form {
         ],
       ),
       ...this.rebuildSection(),
+      this.statusSection(),
+      this.backupSection(),
     ];
   }
 
@@ -455,6 +543,195 @@ export class R34SettingsForm extends Form {
         ],
       ),
     ];
+  }
+
+  // Row builder ------------------------------------------------------------
+
+  private rowBuilderSection(): ListSectionElement {
+    const rows = getHomeRows();
+    return Section(
+      {
+        id: "row-builder",
+        header: "Add a Home Row",
+        footer:
+          this.rowMessage ??
+          "Pick a site and order, type the tags (space between tags, - in front to leave one out), then tap Add row. Uncheck a row under Current rows to remove it. If a site has no such order (GIFs on yande.re, Popular on rule34.paheal.net), the row shows Latest.",
+      },
+      [
+        SelectRow("row-site", {
+          title: "Site",
+          value: [this.newRowSite],
+          options: DEFAULT_HOME_SITES.map((id) => ({ id, title: SITE_NAMES[id] })),
+          minItemCount: 1,
+          maxItemCount: 1,
+          onValueChange: Application.Selector(this as R34SettingsForm, "onRowSite"),
+        }),
+        SelectRow("row-sort", {
+          title: "Order",
+          value: [this.newRowSort],
+          options: ROW_SORTS,
+          minItemCount: 1,
+          maxItemCount: 1,
+          onValueChange: Application.Selector(this as R34SettingsForm, "onRowSort"),
+        }),
+        InputRow("row-tags", {
+          title: "Tags",
+          value: this.newRowTags,
+          onValueChange: Application.Selector(this as R34SettingsForm, "onRowTags"),
+        }),
+        ButtonRow("row-add", {
+          title: "Add row",
+          onSelect: Application.Selector(this as R34SettingsForm, "onRowAdd"),
+        }),
+        ...(rows.length
+          ? [
+              SelectRow("row-current", {
+                title: "Current rows",
+                value: rows,
+                options: rows.map((r) => ({ id: r, title: r })),
+                minItemCount: 0,
+                maxItemCount: rows.length,
+                onValueChange: Application.Selector(this as R34SettingsForm, "onRowsKept"),
+              }),
+            ]
+          : []),
+      ],
+    );
+  }
+
+  async onRowSite(value: string[]): Promise<void> {
+    this.newRowSite = (value[0] as SiteId) ?? "rule34xxx";
+    this.reloadForm();
+  }
+
+  async onRowSort(value: string[]): Promise<void> {
+    this.newRowSort = value[0] ?? "new";
+    this.reloadForm();
+  }
+
+  async onRowTags(value: string): Promise<void> {
+    this.newRowTags = value;
+  }
+
+  async onRowAdd(): Promise<void> {
+    // Commas separate rows, so they can't be in tags.
+    const tags = this.newRowTags.replace(/,/g, " ").trim().split(/\s+/).filter(Boolean).join(" ");
+    if (!tags) {
+      this.rowMessage = "Type at least one tag first.";
+    } else {
+      const row = `${this.newRowSite}: ${tags} (${this.newRowSort})`;
+      const rows = getHomeRows();
+      if (rows.includes(row)) {
+        this.rowMessage = `${row} is already a row.`;
+      } else {
+        Application.setState([...rows, row].join(", "), HOME_ROWS_KEY);
+        this.rowMessage = `Added ${row}. It shows on the home page next time it loads.`;
+        this.newRowTags = "";
+      }
+    }
+    this.reloadForm();
+  }
+
+  async onRowsKept(value: string[]): Promise<void> {
+    Application.setState(value.join(", "), HOME_ROWS_KEY);
+    this.rowMessage = undefined;
+    this.reloadForm();
+  }
+
+  // Site status ------------------------------------------------------------
+
+  private statusSection(): ListSectionElement {
+    return Section(
+      {
+        id: "status",
+        header: "Site Status",
+        footer: this.siteStatus
+          ? "Checked just now. Not responding usually means the site is down or busy; try again later."
+          : "Tests each site once and shows whether it works, needs a key, rejected your key, or isn't responding.",
+      },
+      [
+        ButtonRow("status-check", {
+          title: this.siteStatus ? "Check again" : "Check sites",
+          onSelect: Application.Selector(this as R34SettingsForm, "onCheckSites"),
+        }),
+        ...(this.siteStatus ?? []).map((row, i) => LabelRow(`status-${i}`, { title: row.name, value: row.status })),
+      ],
+    );
+  }
+
+  async onCheckSites(): Promise<void> {
+    this.siteStatus = siteChecker ? await siteChecker() : [];
+    this.reloadForm();
+  }
+
+  // Backup -----------------------------------------------------------------
+
+  private backupSection(): ListSectionElement {
+    return Section(
+      {
+        id: "backup",
+        header: "Backup",
+        footer:
+          this.backupMessage ??
+          "Make backup code puts your settings (sites, rows, hidden tags, filters, album options) in the Code box as text: select it and copy it somewhere safe. To restore, paste a code into Restore from and tap Restore. API keys are left out unless Include API keys is on; anyone with that code can use your keys.",
+      },
+      [
+        ToggleRow("backup-keys", {
+          title: "Include API keys",
+          value: this.backupKeys,
+          onValueChange: Application.Selector(this as R34SettingsForm, "onBackupKeys"),
+        }),
+        ButtonRow("backup-make", {
+          title: "Make backup code",
+          onSelect: Application.Selector(this as R34SettingsForm, "onBackupMake"),
+        }),
+        InputRow("backup-code", {
+          title: "Code",
+          value: this.backupCode,
+          onValueChange: Application.Selector(this as R34SettingsForm, "onBackupCodeEdit"),
+        }),
+        InputRow("backup-restore", {
+          title: "Restore from",
+          value: this.restoreText,
+          onValueChange: Application.Selector(this as R34SettingsForm, "onRestoreText"),
+        }),
+        ButtonRow("backup-apply", {
+          title: "Restore",
+          onSelect: Application.Selector(this as R34SettingsForm, "onRestore"),
+        }),
+      ],
+    );
+  }
+
+  async onBackupKeys(value: boolean): Promise<void> {
+    this.backupKeys = value;
+    this.backupCode = "";
+  }
+
+  async onBackupMake(): Promise<void> {
+    this.backupCode = makeBackup(this.backupKeys);
+    this.backupMessage = `Code made${this.backupKeys ? " with your API keys" : ""}. Select the Code box text and copy it.`;
+    this.reloadForm();
+  }
+
+  async onBackupCodeEdit(value: string): Promise<void> {
+    // The code box is for copying; edits aren't saved anywhere.
+    this.backupCode = value;
+  }
+
+  async onRestoreText(value: string): Promise<void> {
+    this.restoreText = value;
+  }
+
+  async onRestore(): Promise<void> {
+    try {
+      const count = restoreBackup(this.restoreText);
+      this.backupMessage = `Restored ${count} setting${count === 1 ? "" : "s"}.`;
+      this.restoreText = "";
+    } catch (e) {
+      this.backupMessage = (e as Error).message;
+    }
+    this.reloadForm();
   }
 
   async onRebuildPick(value: string[]): Promise<void> {

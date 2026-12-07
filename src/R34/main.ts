@@ -71,6 +71,7 @@ import {
   getHomeSorts,
   getPopularWindow,
   getSharpThumbnails,
+  setSiteChecker,
   R34SettingsForm,
 } from "./settings";
 import { R34Interceptor } from "./interceptor";
@@ -337,7 +338,10 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
       ...site.sorts.map((sort) => ({ id: sortId(site, sort), label: `${site.name}: ${SORT_LABELS[sort]}` })),
       ...(hasPools(site) ? [{ id: sortId(site, "pools"), label: `${site.name}: Pools` }] : []),
     ]);
-    const all = ALL_SORTS.map((sort) => ({ id: sortId("all", sort), label: `All sites: ${SORT_LABELS[sort]}` }));
+    const all = [
+      ...ALL_SORTS.map((sort) => ({ id: sortId("all", sort), label: `All sites: ${SORT_LABELS[sort]}` })),
+      { id: sortId("all", "pools"), label: "All sites: Pools" },
+    ];
     return [...all, ...perSite];
   }
 
@@ -357,6 +361,20 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     if (rowSort === "pools") {
       const page = metadata?.page ?? 1;
       const poolSort = (query.metadata?.search ?? defaultSearch()).poolSort ?? "updated";
+      if (siteId === "all") {
+        // Each pool site's page at once, grouped by site.
+        const results = await Promise.all(
+          POOL_SITES.map((site) =>
+            this.poolList(site, tags.join(" "), page, poolSort)
+              .then((r) => ({ site, ...r }))
+              .catch(() => ({ site, items: [] as SearchResultItem[], hasMore: false })),
+          ),
+        );
+        const items = results.flatMap(({ site, items }) =>
+          items.map((item) => ({ ...item, subtitle: `${POOL_SITE_NAME[site]} · ${item.subtitle ?? ""}` })),
+        );
+        return { items, metadata: results.some((r) => r.hasMore) ? { page: page + 1 } : undefined };
+      }
       const { items, hasMore } = await this.poolList(siteId as PoolSite, tags.join(" "), page, poolSort);
       return { items, metadata: hasMore ? { page: page + 1 } : undefined };
     }
@@ -1026,3 +1044,27 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
 }
 
 export const R34 = new R34Extension();
+
+/**
+ * Settings' Check sites: one small Latest request per site, with the error
+ * sorted into something you can act on.
+ */
+setSiteChecker(async () =>
+  Promise.all(
+    SITES.map(async (site) => {
+      if (!isUsable(site)) return { name: site.name, status: "Needs API key" };
+      try {
+        const timeout = Application.sleep(15).then(() => {
+          throw new Error("timeout");
+        });
+        const result = await Promise.race([site.search([], 1, "new", undefined, 1), timeout]);
+        return { name: site.name, status: result.posts.length || result.lastId ? "Working" : "No posts came back" };
+      } catch (e) {
+        const message = (e as Error).message ?? "";
+        if (/rejected the user ID or API key/i.test(message)) return { name: site.name, status: "Key rejected" };
+        if (/timeout/i.test(message)) return { name: site.name, status: "Not responding" };
+        return { name: site.name, status: `Error: ${message.replace(/^[^:]+:\s*/, "").slice(0, 60)}` };
+      }
+    }),
+  ),
+);

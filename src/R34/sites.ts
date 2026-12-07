@@ -545,9 +545,12 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
     }
     const json1 = options.xml ? "" : "json=1&";
     const { status, body } = await get(`${base}/index.php?page=dapi&s=post&q=index&${json1}${params}${auth}`);
-    if (status === 401 || status === 403) {
+    // rule34.xxx answers a wrong or missing key with a 200 and an <error>.
+    if (status === 401 || status === 403 || /<error>[^<]*authentication/i.test(body)) {
       throw new Error(`${name} rejected the user ID or API key. Check them in the R34 extension settings.`);
     }
+    const siteError = body.match(/^\s*(?:<\?xml[^>]*>)?\s*<error>([^<]*)<\/error>/i)?.[1];
+    if (siteError) throw new Error(`${name}: ${siteError}`);
     if (options.xml) return dapiXmlPosts(body, name);
     const json = parseJson<DapiPost[] | { post?: DapiPost[] }>(body, name);
     if (!json) return [];
