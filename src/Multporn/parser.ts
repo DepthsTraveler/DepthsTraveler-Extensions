@@ -19,6 +19,15 @@ export interface ComicInfo {
   status: "Ongoing" | "Completed";
   /** Address of the gallery's page list; missing for videos, games and series pages. */
   galleryUrl: string | undefined;
+  /** Artist or author pages, e.g. "authors_comics/aarokira". */
+  authorPaths: string[];
+  /** Breadcrumb names, e.g. ["Home", "Comics Russian", "Kammoner"]. */
+  crumbs: string[];
+  /** The uploads language field ("English"), when there is one. */
+  languageField: string | undefined;
+  rating: number | undefined;
+  votes: number | undefined;
+  views: number | undefined;
 }
 
 export interface GalleryPage {
@@ -70,7 +79,26 @@ export function parseComic(html: string): ComicInfo {
       .toArray()
       .map((el) => $(el).text().trim())
       .filter(Boolean);
-  const authors = names('.field[class*="field-name-field-author"], .field[class*="field-name-field-artist"]');
+  const authorFields = '.field[class*="field-name-field-author"], .field[class*="field-name-field-artist"]';
+  const authors = names(authorFields);
+  const authorPaths = $(authorFields)
+    .find("a[href]")
+    .toArray()
+    .map((el) => ($(el).attr("href") ?? "").split("?")[0]?.replace(/^\//, "") ?? "")
+    .filter((p) => /^(authors[a-z_]*|user_content\/artists)\/[^/]+$/.test(p));
+  const crumbs = $('[typeof="v:Breadcrumb"] a, .breadcrumb a')
+    .toArray()
+    .map((el) => $(el).text().trim())
+    .filter(Boolean);
+  const languageField = $('.field[class*="language"] a').first().text().trim() || undefined;
+  const number = (text: string | undefined) => {
+    const n = Number((text ?? "").replace(/,/g, ""));
+    return Number.isFinite(n) && text ? n : undefined;
+  };
+  const plain = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  const rating = number(plain.match(/Average:\s*([\d.]+)/)?.[1]);
+  const votes = number(plain.match(/\(\s*([\d,]+)\s*votes?\s*\)/)?.[1]);
+  const views = number(plain.match(/([\d,]+)\s*views\b/)?.[1]);
   // Unfinished comics are also filed under an "Ongoing" section.
   const sectionLinks = $('.field[class*="group"], .field[class*="field-name-field-section"]').find("a").toArray();
   const ongoing = sectionLinks.some((el) => /\/ongoings?\b/i.test($(el).attr("href") ?? ""));
@@ -91,6 +119,12 @@ export function parseComic(html: string): ComicInfo {
     sections: [...new Set(sections)],
     status,
     galleryUrl: config ? absolute(config) : undefined,
+    authorPaths: [...new Set(authorPaths)],
+    crumbs,
+    languageField,
+    rating,
+    votes,
+    views,
   };
 }
 
