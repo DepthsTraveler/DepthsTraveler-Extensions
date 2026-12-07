@@ -11,7 +11,7 @@ export const PAGE_SIZE = 30;
 import { USER_AGENT } from "./interceptor";
 const IMAGE_FILE = /\.(jpe?g|png|gif|webp|avif)(\?|$)/i;
 
-export type SortOrder = "new" | "score" | "gif";
+export type SortOrder = "new" | "score" | "gif" | "random";
 
 /** How far back Popular looks: "all" is all-time. */
 export type PopularWindow = "day" | "week" | "month" | "year" | "all";
@@ -38,6 +38,8 @@ export interface Site {
     limit?: number,
     window?: PopularWindow,
   ): Promise<PostPage>;
+  /** Artist, character and series tags, for sites whose post lists don't label them. */
+  tagTypes?(post: BooruPost): Promise<TagTypes | undefined>;
   /** A post's variants (children), not counting the post itself. */
   variants?(post: BooruPost): Promise<BooruPost[]>;
   /** Most posts one request returns; albums fetch this many at a time. */
@@ -45,6 +47,46 @@ export interface Site {
   /** Seconds to wait between album requests, for sites that ask for a rate limit. */
   requestDelay: number;
   getPost(id: string): Promise<BooruPost | undefined>;
+}
+
+export interface TagTypes {
+  artists: string[];
+  characters: string[];
+  copyrights: string[];
+}
+
+function shuffle<T>(list: T[]): T[] {
+  const out = [...list];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j]!, out[i]!];
+  }
+  return out;
+}
+
+const newestIds = new Map<string, number>();
+
+/**
+ * Random posts for sites with no random sort: jump to a random spot in the
+ * site's post IDs and read the posts just below it.
+ */
+async function randomJump(site: Site, tags: string[], limit: number): Promise<PostPage> {
+  let newest = newestIds.get(site.id);
+  if (!newest) {
+    const top = await site.search([], 1, "new", undefined, 5);
+    newest = Math.max(0, top.lastId ?? 0, ...top.posts.map((p) => Number(p.id)).filter(Number.isFinite));
+    if (newest) newestIds.set(site.id, newest);
+  }
+  if (newest) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = Math.floor(newest * (0.02 + Math.random() * 0.98));
+      const page = await site.search(tags, 1, "new", before, limit);
+      if (page.posts.length) return { posts: shuffle(page.posts), hasMore: true };
+    }
+  }
+  // Tags too narrow for a random jump to land in: shuffle the newest posts.
+  const page = await site.search(tags, 1, "new", undefined, limit);
+  return { posts: shuffle(page.posts), hasMore: false };
 }
 
 export async function get(url: string): Promise<{ status: number; body: string }> {
@@ -224,6 +266,10 @@ interface DapiOptions {
   xml: boolean;
   /** Set for sites that only answer with a user ID and API key. */
   keySite?: "rule34xxx" | "gelbooru";
+  /** The site understands sort:random. */
+  randomTag: boolean;
+  /** Where artist, character and series labels come from. */
+  tagSource: "tag_info" | "tag_index" | "html";
 }
 
 function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], options: DapiOptions): Site {
@@ -233,10 +279,18 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
     maxBatch: options.maxBatch,
     requestDelay: 0,
     tagLimit: 40,
-    sorts: ["new", "score", "gif"],
+    sorts: ["new", "score", "gif", "random"],
     needsKey: !!options.keySite,
     async search(tags, page, sort, beforeId, limit = PAGE_SIZE, window) {
-      const extra = sort === "score" ? ["sort:score:desc", "-video"] : sort === "gif" ? gifTags : [];
+      if (sort === "random" && !options.randomTag) return randomJump(site, tags, limit);
+      const extra =
+        sort === "score"
+          ? ["sort:score:desc", "-video"]
+          : sort === "gif"
+            ? gifTags
+            : sort === "random"
+              ? ["sort:random", "-video"]
+              : [];
       if (beforeId) extra.push(`id:<${beforeId}`);
       // No date search on these sites, but post IDs grow with time: limit
       // Popular to posts newer than the first post of the window.
@@ -246,16 +300,24 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
       }
       checkTagLimit(site, tags, extra);
       const query = withExclusions(tags, extra, site.tagLimit);
-      const pid = beforeId ? 0 : page - 1;
+      // Random: every load is a new draw, so the page number doesn't matter.
+      const pid = beforeId || sort === "random" ? 0 : page - 1;
       const posts = await dapiRequest(`limit=${limit}&pid=${pid}&tags=${encodeURIComponent(query.join(" "))}`);
       return {
         posts: onlyGifs(
           posts.map((p) => dapiPost(id, p)).filter((p): p is BooruPost => !!p),
           sort,
         ),
-        hasMore: posts.length >= limit,
+        hasMore: sort === "random" ? posts.length > 0 : posts.length >= limit,
         lastId: lowestId(posts.map((p) => p.id)),
       };
+    },
+    async tagTypes(post) {
+      return options.tagSource === "tag_info"
+        ? tagInfoTypes(post)
+        : options.tagSource === "tag_index"
+          ? tagIndexTypes(post)
+          : htmlTagTypes(post);
     },
     async getPost(postId) {
       const posts = await dapiRequest(`id=${encodeURIComponent(postId)}`);
@@ -299,6 +361,49 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
     Application.setState(b[0], key);
     registerKey(key);
     return b[0];
+  }
+
+  /** rule34.xxx: its JSON lists each tag's type when asked for tag_info. */
+  async function tagInfoTypes(post: BooruPost): Promise<TagTypes | undefined> {
+    const { body } = await get(`${base}/index.php?page=dapi&s=post&q=index&json=1&fields=tag_info&id=${post.id}${authParams()}`);
+    const json = parseJson<{ tag_info?: { tag: string; type: string }[] }[]>(body, name);
+    const info = json?.[0]?.tag_info;
+    if (!info) return undefined;
+    const of = (type: string) => info.filter((t) => t.type === type).map((t) => t.tag);
+    return { artists: of("artist"), characters: of("character"), copyrights: of("copyright") };
+  }
+
+  /** Gelbooru: the tag API takes a post's tags and returns their types (1 artist, 3 series, 4 character). */
+  async function tagIndexTypes(post: BooruPost): Promise<TagTypes | undefined> {
+    const names = post.tags.slice(0, 100).join(" ");
+    const { body } = await get(
+      `${base}/index.php?page=dapi&s=tag&q=index&json=1&limit=100&names=${encodeURIComponent(names)}${authParams()}`,
+    );
+    const json = parseJson<{ tag?: { name: string; type: number | string }[] } | { name: string; type: number | string }[]>(body, name);
+    const list = (Array.isArray(json) ? json : json?.tag) ?? [];
+    if (!list.length) return undefined;
+    const of = (type: number) => list.filter((t) => Number(t.type) === type).map((t) => t.name);
+    return { artists: of(1), characters: of(4), copyrights: of(3) };
+  }
+
+  /** TBIB: its API has no tag types, but the post page labels each tag. */
+  async function htmlTagTypes(post: BooruPost): Promise<TagTypes | undefined> {
+    const { body } = await get(`${base.replace("api.", "")}/index.php?page=post&s=view&id=${post.id}`);
+    const $ = cheerio.load(body);
+    const of = (type: string) =>
+      $(`li.tag-type-${type} > a`)
+        .toArray()
+        .map((el) => $(el).text().trim().replace(/\s+/g, "_"))
+        .filter((t) => t && t !== "?");
+    const result = { artists: of("artist"), characters: of("character"), copyrights: of("copyright") };
+    return result.artists.length || result.characters.length || result.copyrights.length ? result : undefined;
+  }
+
+  function authParams(): string {
+    if (!options.keySite) return "";
+    const credentials = getCredentials(options.keySite);
+    if (!credentials) throw new Error(`${name} needs your user ID and API key. Add them in the R34 extension settings.`);
+    return `&user_id=${encodeURIComponent(credentials.userId)}&api_key=${encodeURIComponent(credentials.apiKey)}`;
   }
 
   async function dapiRequest(params: string): Promise<DapiPost[]> {
@@ -383,7 +488,7 @@ const e621: Site = {
   // e621 asks for at most 2 requests a second.
   requestDelay: 0.5,
   tagLimit: 40,
-  sorts: ["new", "score", "gif"],
+  sorts: ["new", "score", "gif", "random"],
   needsKey: false,
   async search(tags, page, sort, beforeId, limit = PAGE_SIZE, window) {
     // Top-scored posts are mostly videos, which Paperback can't show, so
@@ -395,7 +500,10 @@ const e621: Site = {
         ? ["order:score", ...(span !== "all" ? [`date:${span}`] : [])]
         : sort === "gif"
           ? ["type:gif"]
-          : [];
+          : sort === "random"
+            ? ["order:random"]
+            : [];
+    if (sort === "random") page = 1;
     checkTagLimit(e621, tags, extra);
     const query = withExclusions(tags, [...extra, "-type:webm", "-type:mp4", "-type:swf"], e621.tagLimit);
     const { body } = await get(
@@ -408,6 +516,20 @@ const e621: Site = {
       posts: onlyGifs(posts.map(e621Post).filter((p): p is BooruPost => !!p), sort),
       hasMore: posts.length >= limit,
       lastId: lowestId(posts.map((p) => p.id)),
+    };
+  },
+  async tagTypes(post) {
+    // e621's newer post format lists tags without categories: look them up
+    // (1 artist, 3 series, 4 character).
+    const names = post.tags.slice(0, 300).join(",");
+    const { body } = await get(`https://e621.net/tags.json?limit=320&search%5Bname%5D=${encodeURIComponent(names)}`);
+    const list = parseJson<{ name: string; category: number }[] | { tags?: unknown }>(body, "e621");
+    if (!Array.isArray(list) || !list.length) return undefined;
+    const of = (category: number) => list.filter((t) => t.category === category).map((t) => t.name);
+    return {
+      artists: of(1).filter((a) => !["conditional_dnp", "sound_warning", "unknown_artist"].includes(a)),
+      characters: of(4),
+      copyrights: of(3),
     };
   },
   async getPost(id) {
@@ -475,7 +597,7 @@ const danbooru: Site = {
   maxBatch: 200,
   requestDelay: 0,
   tagLimit: 2,
-  sorts: ["new", "score", "gif"],
+  sorts: ["new", "score", "gif", "random"],
   needsKey: false,
   async search(tags, page, sort, beforeId, limit = PAGE_SIZE, window) {
     // order:rank is Danbooru's "popular right now"; order:score across the
@@ -490,10 +612,14 @@ const danbooru: Site = {
         : sort === "gif"
           ? ["filetype:gif"]
           : [];
+    // order:random times out on Danbooru; its random option doesn't, and
+    // doesn't use up a search tag.
+    const random = sort === "random" ? "&random=true" : "";
+    if (sort === "random") page = 1;
     checkTagLimit(danbooru, tags, extra);
     const query = [...tags, ...extra];
     const { body } = await get(
-      `https://danbooru.donmai.us/posts.json?limit=${limit}&page=${beforeId ? `b${beforeId}` : page}&tags=${encodeURIComponent(query.join(" "))}`,
+      `https://danbooru.donmai.us/posts.json?limit=${limit}&page=${beforeId ? `b${beforeId}` : page}${random}&tags=${encodeURIComponent(query.join(" "))}`,
     );
     const json = parseJson<DanbooruPost[] | { message?: string }>(body, "Danbooru");
     if (json && !Array.isArray(json)) throw new Error(`Danbooru: ${json.message ?? "search failed"}`);
@@ -557,9 +683,10 @@ const paheal: Site = {
   maxBatch: 100,
   requestDelay: 0,
   tagLimit: 3,
-  sorts: ["new", "gif"],
+  sorts: ["new", "gif", "random"],
   needsKey: false,
   async search(tags, page, sort, beforeId, limit = PAGE_SIZE) {
+    if (sort === "random") return randomJump(paheal, tags, limit);
     const extra = sort === "gif" ? ["gif"] : [];
     // Deep page numbers send paheal back to the newest posts, so albums page
     // with an id< tag, which counts toward the 3-tag limit.
@@ -641,10 +768,14 @@ const yandere: Site = {
   maxBatch: 1000,
   requestDelay: 0,
   tagLimit: 6,
-  sorts: ["new", "score"],
+  sorts: ["new", "score", "random"],
   needsKey: false,
   async search(tags, page, sort, beforeId, limit = PAGE_SIZE, window) {
     const extra: string[] = [];
+    if (sort === "random") {
+      extra.push("order:random");
+      page = 1;
+    }
     if (sort === "score") {
       extra.push("order:score");
       if (window && window !== "all") {
@@ -676,6 +807,8 @@ export const SITES: Site[] = [
     maxBatch: 1000,
     xml: true,
     keySite: "rule34xxx",
+    randomTag: true,
+    tagSource: "tag_info",
   }),
   e621,
   danbooru,
@@ -683,10 +816,17 @@ export const SITES: Site[] = [
     maxBatch: 100,
     xml: false,
     keySite: "gelbooru",
+    randomTag: true,
+    tagSource: "tag_index",
   }),
   paheal,
   // TBIB needs no key; its JSON leaves out file links and dates, so it's read as XML.
-  dapiSite("tbib", "TBIB", "https://tbib.org", ["gif", "-video"], { maxBatch: 1000, xml: true }),
+  dapiSite("tbib", "TBIB", "https://tbib.org", ["gif", "-video"], {
+    maxBatch: 1000,
+    xml: true,
+    randomTag: false,
+    tagSource: "html",
+  }),
   yandere,
 ];
 

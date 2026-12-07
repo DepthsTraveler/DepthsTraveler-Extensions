@@ -23,6 +23,22 @@ const HIDDEN_SERIES_KEY = "r34_hidden_series";
 const SHARP_KEY = "r34_sharp_thumbnails";
 const HIDE_VARIANTS_KEY = "r34_hide_variants";
 const ALBUM_FILTERS_KEY = "r34_album_filters";
+const HIDE_SEEN_KEY = "r34_hide_seen";
+const ALBUM_ORDER_KEY = "r34_album_order";
+
+/** Rows and searches skip posts you've opened. On by default. */
+export function getHideSeen(): boolean {
+  return (Application.getState(HIDE_SEEN_KEY) as boolean | undefined) ?? true;
+}
+
+/** Page order inside album chapters. */
+export function getAlbumNewestFirst(): boolean {
+  return Application.getState(ALBUM_ORDER_KEY) === "newest";
+}
+export const ALBUM_ORDER_OPTIONS = [
+  { id: "oldest", title: "Oldest first" },
+  { id: "newest", title: "Newest first" },
+];
 
 /** Show only a picture's main version; its variants open as extra pages. On by default. */
 export function getHideVariants(): boolean {
@@ -40,6 +56,7 @@ export const BUILTIN_SORTS = [
   { id: "new", title: "Latest" },
   { id: "gif", title: "GIFs" },
   { id: "pools", title: "Pools (e621, Danbooru, yande.re)" },
+  { id: "random", title: "Random" },
 ];
 
 const POPULAR_WINDOW_KEY = "r34_popular_window";
@@ -60,7 +77,8 @@ export function getPopularWindow(): "day" | "week" | "month" | "year" | "all" {
 /** Which of each site's rows (Popular, Latest, GIFs) show on the home page. */
 export function getHomeSorts(): string[] {
   const stored = Application.getState(HOME_SORTS_KEY) as string[] | undefined;
-  return Array.isArray(stored) ? stored : BUILTIN_SORTS.map((s) => s.id);
+  // Random is new in 2.1.0 and off until chosen.
+  return Array.isArray(stored) ? stored : BUILTIN_SORTS.map((s) => s.id).filter((id) => id !== "random");
 }
 
 /** Custom home rows as typed, e.g. "e621: dragon (score)". */
@@ -204,6 +222,20 @@ export class R34SettingsForm extends Form {
       ),
       Section(
         {
+          id: "seen",
+          header: "Seen Posts",
+          footer: "With this on, posts you've opened stop showing in home rows and searches. Albums and pools still show everything. Clear saved data resets the list.",
+        },
+        [
+          ToggleRow("hide-seen", {
+            title: "Hide posts I've opened",
+            value: getHideSeen(),
+            onValueChange: Application.Selector(this as R34SettingsForm, "onHideSeenChange"),
+          }),
+        ],
+      ),
+      Section(
+        {
           id: "thumbnails",
           header: "Thumbnails",
           footer: "Sharper thumbnails load each post's mid-size image (about 850 pixels) instead of the small preview. Slower on cellular. rule34.paheal.net has no mid-size image and keeps its preview.",
@@ -283,7 +315,7 @@ export class R34SettingsForm extends Form {
           id: "albums",
           header: "Albums",
           footer:
-            "Searching tags shows an Album entry first. It holds every post under the search, one chapter per month. Each refresh adds new posts, then loads older posts up to this amount, so big tags fill in over several refreshes. Higher amounts make each refresh slower.",
+            "Searching tags shows an Album entry first. It holds every post under the search, one chapter per month, plus a Best of chapter with its 100 highest-scored posts (not on rule34.paheal.net). Each refresh adds new posts, then loads older posts up to this amount, so big tags fill in over several refreshes. Higher amounts make each refresh slower. Page order sets the order of posts inside each month.",
         },
         [
           StepperRow("album-posts", {
@@ -295,6 +327,14 @@ export class R34SettingsForm extends Form {
             stepValue: ALBUM_POSTS_STEP,
             loopOver: false,
             onValueChange: Application.Selector(this as R34SettingsForm, "onAlbumPostsChange"),
+          }),
+          SelectRow("album-order", {
+            title: "Page order",
+            value: [getAlbumNewestFirst() ? "newest" : "oldest"],
+            options: ALBUM_ORDER_OPTIONS,
+            minItemCount: 1,
+            maxItemCount: 1,
+            onValueChange: Application.Selector(this as R34SettingsForm, "onAlbumOrderChange"),
           }),
         ],
       ),
@@ -357,6 +397,15 @@ export class R34SettingsForm extends Form {
 
   async onHideVariantsChange(value: boolean): Promise<void> {
     Application.setState(value, HIDE_VARIANTS_KEY);
+  }
+
+  async onHideSeenChange(value: boolean): Promise<void> {
+    Application.setState(value, HIDE_SEEN_KEY);
+  }
+
+  async onAlbumOrderChange(value: string[]): Promise<void> {
+    Application.setState(value[0] ?? "oldest", ALBUM_ORDER_KEY);
+    this.reloadForm();
   }
 
   async onAlbumFiltersChange(value: boolean): Promise<void> {

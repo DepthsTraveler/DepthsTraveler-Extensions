@@ -3,6 +3,8 @@
  * (albums, daily Popular markers), so Clear saved data can find them.
  * Paperback has no way to list an extension's saved keys.
  */
+import { forgetSeen } from "./seen";
+
 const REGISTRY_KEY = "r34_saved_registry";
 const FIXED_KEYS = ["r34_pool_checks_e621", "r34_pool_checks_danbooru", "r34_pool_checks_yandere"];
 const MAX_ENTRIES = 2000;
@@ -45,4 +47,5 @@ export function clearSavedData(): void {
   for (let i = 0; i < (meta?.chunks ?? 0); i++) Application.setState(null, `r34_yandere_tags_${i}`);
   Application.setState(null, "r34_yandere_tags_meta");
   Application.setState({ keys: [], albums: [] }, REGISTRY_KEY);
+  forgetSeen();
 }

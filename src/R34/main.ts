@@ -29,6 +29,7 @@ import {
 import { isAllowed, parseTagList, searchAsksForExcluded } from "./filter";
 import type { BooruPost, R34Metadata } from "./models";
 import type pbconfig from "./pbconfig";
+import { isSeen, markSeen } from "./seen";
 import {
   getPool,
   isPoolId,
@@ -53,6 +54,8 @@ import {
   getHomeSites,
   getAlbumFilters,
   getDefaultFilters,
+  getAlbumNewestFirst,
+  getHideSeen,
   getHideVariants,
   getHomeSorts,
   getPopularWindow,
@@ -62,12 +65,14 @@ import {
 import { R34Interceptor } from "./interceptor";
 import { getSite, SITES, type Site, type SortOrder } from "./sites";
 
-const SORT_LABELS: Record<SortOrder, string> = { new: "Newest", score: "Popular", gif: "GIFs" };
+const SORT_LABELS: Record<SortOrder, string> = { new: "Newest", score: "Popular", gif: "GIFs", random: "Random" };
 /** Home rows per site, in this order; "pools" only on e621 and Danbooru. */
 type RowSort = SortOrder | "pools";
-const HOME_ORDER: RowSort[] = ["score", "new", "gif", "pools"];
-const HOME_TITLES: Record<RowSort, string> = { score: "Popular", new: "Latest", gif: "GIFs", pools: "Pools" };
-const ALL_SORTS: SortOrder[] = ["new", "score", "gif"];
+const HOME_ORDER: RowSort[] = ["score", "new", "gif", "random", "pools"];
+const HOME_TITLES: Record<RowSort, string> = { score: "Popular", new: "Latest", gif: "GIFs", random: "Random", pools: "Pools" };
+const ALL_SORTS: SortOrder[] = ["new", "score", "gif", "random"];
+/** Posts in an album's Best of chapter. */
+const BEST_OF = 100;
 /** Pool chapters hold this many pages each. */
 const POOL_CHAPTER = 100;
 
@@ -132,6 +137,7 @@ const ROW_SORT_WORDS: Record<string, SortOrder> = {
   popular: "score",
   gif: "gif",
   gifs: "gif",
+  random: "random",
 };
 
 /**
@@ -184,10 +190,13 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     return parseTagList([getHiddenTagsText(), getHiddenArtistsText(), getHiddenSeriesText()].join(" "));
   }
 
-  /** Rows and searches: also hides variants when "Show variants as pages" is on. */
+  /** Rows and searches: also hides variants and opened posts when those settings are on. */
   private listVisible(posts: BooruPost[]): BooruPost[] {
-    const shown = this.visible(posts);
-    return getHideVariants() ? shown.filter((post) => !post.parentId) : shown;
+    const hideVariants = getHideVariants();
+    const hideSeen = getHideSeen();
+    return this.visible(posts).filter(
+      (post) => !(hideVariants && post.parentId) && !(hideSeen && isSeen(encodeId(post))),
+    );
   }
 
   private visible(posts: BooruPost[]): BooruPost[] {
@@ -214,7 +223,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     const fallback = sites[0] ?? SITES.find(isUsable) ?? getSite("e621");
     const custom = getHomeRows().map((text) => {
       const row = parseRow(text, fallback);
-      const label = row.sort === "score" ? " · Popular" : row.sort === "gif" ? " · GIFs" : "";
+      const label = row.sort === "score" ? " · Popular" : row.sort === "gif" ? " · GIFs" : row.sort === "random" ? " · Random" : "";
       return {
         id: `row:${row.site.id}:${row.sort}:${safeId(row.tags.join(" "))}`,
         title: `${row.site.name}: ${row.tags.join(" ").replace(/_/g, " ")}${label}`,
@@ -543,7 +552,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     );
     // Volume = year and chapter = month, so numbers stay the same as older
     // months fill in below them.
-    return months.map((m) => ({
+    const chapters: Chapter[] = months.map((m) => ({
       chapterId: m.month,
       sourceManga,
       title: `${formatMonth(m)} (${m.count} post${m.count === 1 ? "" : "s"})`,
@@ -553,14 +562,47 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
       publishDate: new Date(m.year, m.monthNumber - 1, 1),
       sortingIndex: m.year * 12 + m.monthNumber,
     }));
+    if (this.hasBestOf(album)) {
+      chapters.push({
+        chapterId: "best",
+        sourceManga,
+        title: `Best of: top ${BEST_OF} by score`,
+        chapNum: 0,
+        langCode: "en",
+        sortingIndex: 1_000_000,
+      });
+    }
+    return chapters;
+  }
+
+  /** Best of needs a score sort, room for its sort tag, and isn't for GIF albums. */
+  private hasBestOf(album: Album): boolean {
+    return album.sort === "new" && album.site.sorts.includes("score") && album.tags.length < album.site.tagLimit;
+  }
+
+  /** The album's highest-scored posts, straight from the site. */
+  private async bestOfPages(album: Album): Promise<string[]> {
+    const filters = getAlbumFilters() ? { ...getDefaultFilters(), poolSort: "updated" } : undefined;
+    const result = await album.site.search(album.tags, 1, "score", undefined, Math.min(BEST_OF, album.site.maxBatch));
+    return this.visible(result.posts)
+      .filter((post) => passesFilters(filters, post))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, BEST_OF)
+      .map((post) => post.fileUrl);
   }
 
   private async albumChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
     const mangaId = chapter.sourceManga.mangaId;
-    let pages = loadAlbumMonth(mangaId, chapter.chapterId);
+    if (chapter.chapterId === "best") {
+      const pages = await this.bestOfPages(parseAlbumId(mangaId));
+      if (!pages.length) throw new Error("No posts in this album have a score yet.");
+      return { id: chapter.chapterId, mangaId, pages };
+    }
+    const newestFirst = getAlbumNewestFirst();
+    let pages = loadAlbumMonth(mangaId, chapter.chapterId, newestFirst);
     if (!pages) {
       await this.albumChapters(chapter.sourceManga);
-      pages = loadAlbumMonth(mangaId, chapter.chapterId);
+      pages = loadAlbumMonth(mangaId, chapter.chapterId, newestFirst);
     }
     if (!pages?.length) throw new Error("This month isn't loaded in the album yet. Refresh the album.");
     return { id: chapter.chapterId, mangaId, pages };
@@ -572,6 +614,16 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     if (isPoolId(mangaId)) return this.poolDetails(mangaId);
     if (isAlbumId(mangaId)) return this.albumDetails(mangaId);
     const { site, post } = await this.loadPost(mangaId);
+    markSeen(encodeId(post));
+    // Sites whose post lists don't label tags: look the labels up.
+    if (!post.artists.length && !post.characters.length && !post.copyrights.length && site.tagTypes) {
+      try {
+        const types = await site.tagTypes(post);
+        if (types) Object.assign(post, types);
+      } catch {
+        // Labels are extra; the post still opens without them.
+      }
+    }
     const named = new Set([...post.artists, ...post.characters, ...post.copyrights]);
     const groups: [string, string, string[]][] = [
       ["artists", "Artists", post.artists],

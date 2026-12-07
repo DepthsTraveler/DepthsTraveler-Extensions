@@ -301,14 +301,14 @@ function monthsOf(index: AlbumIndex): AlbumMonth[] {
     .sort((a, b) => a.month.localeCompare(b.month));
 }
 
-/** Files for one month, oldest first, or undefined if that month isn't loaded. */
-export function loadAlbumMonth(mangaId: string, chapterId: string): string[] | undefined {
+/** Files for one month, oldest first unless newestFirst, or undefined if that month isn't loaded. */
+export function loadAlbumMonth(mangaId: string, chapterId: string, newestFirst = false): string[] | undefined {
   const store = new AlbumStore(mangaId);
   // Chapters from before 1.3.0 were days ("2026-10-18"): use their month.
   const month = chapterId.slice(0, 7);
   if (!store.index?.months[month]) return undefined;
   const posts = store.month(month);
-  return posts.length ? [...posts].sort((a, b) => a[0] - b[0]).map(([, url]) => url) : undefined;
+  return posts.length ? [...posts].sort((a, b) => (newestFirst ? b[0] - a[0] : a[0] - b[0])).map(([, url]) => url) : undefined;
 }
 
 export function albumProgress(mangaId: string): AlbumProgress | undefined {
