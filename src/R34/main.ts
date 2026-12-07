@@ -377,8 +377,8 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
   // Pools -----------------------------------------------------------------------
 
   /**
-   * Pools as list items. A pool's name and its cover post are checked here;
-   * every page is checked when the pool is opened.
+   * Pools as list items. Every page of every pool is checked before it's
+   * listed (see poolPreview), and again when it's opened.
    */
   private async poolList(
     site: PoolSite,
@@ -388,13 +388,13 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     if (searchAsksForExcluded(text.split(/[\s_]+/))) return { items: [], hasMore: false };
     const { pools, hasMore } = await searchPools(site, text, page);
     const named = pools.filter((pool) => !searchAsksForExcluded(pool.name.toLowerCase().split(/[^a-z0-9]+/)));
-    const preview = await poolPreview(site, named);
     const hidden = this.hiddenTags();
+    const preview = await poolPreview(site, named, hidden);
     const items: SearchResultItem[] = [];
     for (const pool of named) {
-      const posts = preview.get(pool.id);
-      const cover = posts?.[0];
-      if (!cover || posts.some((post) => !isAllowed(post, hidden))) continue;
+      const entry = preview.get(pool.id);
+      if (!entry?.ok) continue;
+      const cover = entry.cover;
       items.push({
         mangaId: poolMangaId(pool),
         imageUrl: thumb(cover),

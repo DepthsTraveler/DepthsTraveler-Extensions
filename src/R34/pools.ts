@@ -1,3 +1,4 @@
+import { excludedTagList, isAllowed } from "./filter";
 import type { BooruPost } from "./models";
 import {
   danbooruPost,
@@ -134,38 +135,119 @@ function parsePosts(site: PoolSite, body: string): { posts: BooruPost[]; ids: nu
   return { posts: list.map(danbooruPost).filter((p): p is BooruPost => !!p), ids: list.map((p) => Number(p.id)) };
 }
 
+/** Saved verdicts: per site, pool ID -> [page count when checked, passed]. */
+type Verdicts = { hidden: string; pools: Record<string, [number, boolean]> };
+const MAX_VERDICTS = 3000;
+
+function verdictKey(site: PoolSite): string {
+  return `r34_pool_checks_${site}`;
+}
+
 /**
- * Posts to check before a pool is listed, first page first (that's its cover).
- * e621 and Danbooru: just the first page of each, fetched by ID in one
- * request; every page is checked when the pool opens. yande.re's list has no
- * post IDs, and its pool page costs one request with every post, so each
- * pool is read whole (five at a time) and every page is checked up front.
+ * Each pool's cover and whether every page passes the built-in filter and
+ * hidden tags, so lists never show a pool that refuses to open.
+ * - e621: one request per pool asks e621 for any post in the pool carrying
+ *   a blocked tag (an OR search), so nothing big is downloaded.
+ * - Danbooru: its 2-tag limit rules that out, so the pool's pages are read
+ *   (one request per 200), five pools at a time.
+ * - yande.re: its pool page has every post in one request.
+ * Results are saved until the pool's page count or the hidden tags change.
  */
-export async function poolPreview(site: PoolSite, pools: Pool[]): Promise<Map<number, BooruPost[]>> {
-  const preview = new Map<number, BooruPost[]>();
-  if (site !== "yandere") {
-    const posts = await postsById(site, pools.map((p) => p.postIds[0]).filter((id): id is number => !!id));
-    const byId = new Map(posts.map((post) => [post.id, post]));
+export async function poolPreview(
+  site: PoolSite,
+  pools: Pool[],
+  hidden: Set<string>,
+): Promise<Map<number, { cover: BooruPost; ok: boolean }>> {
+  const result = new Map<number, { cover: BooruPost; ok: boolean }>();
+  const hiddenKey = [...hidden].sort().join(" ");
+  const stored = Application.getState(verdictKey(site)) as Verdicts | undefined;
+  const verdicts: Verdicts = stored && stored.hidden === hiddenKey ? stored : { hidden: hiddenKey, pools: {} };
+  const known = (pool: Pool) => {
+    const v = verdicts.pools[String(pool.id)];
+    return v && v[0] === pool.postCount ? v[1] : undefined;
+  };
+  const remember = (pool: Pool, ok: boolean) => {
+    verdicts.pools[String(pool.id)] = [pool.postCount, ok];
+  };
+
+  if (site === "yandere") {
+    for (let i = 0; i < pools.length; i += 5) {
+      await Promise.all(
+        pools.slice(i, i + 5).map(async (pool) => {
+          try {
+            const full = await getPool("yandere", pool.id);
+            const posts = full ? await poolPosts(full) : [];
+            if (!posts[0]) return;
+            const ok = posts.every((post) => isAllowed(post, hidden));
+            remember(pool, ok);
+            result.set(pool.id, { cover: posts[0], ok });
+          } catch {
+            // Couldn't read it: left out of the list.
+          }
+        }),
+      );
+    }
+  } else {
+    const covers = await postsById(site, pools.map((p) => p.postIds[0]).filter((id): id is number => !!id));
+    const byId = new Map(covers.map((post) => [post.id, post]));
+    const unknown: Pool[] = [];
     for (const pool of pools) {
       const cover = byId.get(String(pool.postIds[0]));
-      if (cover) preview.set(pool.id, [cover]);
+      if (!cover) continue;
+      const ok = known(pool);
+      if (ok === undefined) unknown.push(pool);
+      else result.set(pool.id, { cover, ok: ok && isAllowed(cover, hidden) });
     }
-    return preview;
-  }
-  for (let i = 0; i < pools.length; i += 5) {
-    await Promise.all(
-      pools.slice(i, i + 5).map(async (pool) => {
+    if (site === "e621") {
+      const blocked = [...excludedTagList(), ...hidden].slice(0, 39);
+      const fits = excludedTagList().length + hidden.size <= 39;
+      let last = 0;
+      for (const pool of unknown) {
+        const cover = byId.get(String(pool.postIds[0]));
+        if (!cover) continue;
+        // e621 asks for at most 2 requests a second: wait only for what's left of the half second.
+        const wait = 500 - (Date.now() - last);
+        if (last && wait > 0) await Application.sleep(wait / 1000);
+        last = Date.now();
         try {
-          const full = await getPool("yandere", pool.id);
-          const posts = full ? await poolPosts(full) : [];
-          if (posts.length) preview.set(pool.id, posts);
+          let ok: boolean;
+          if (fits) {
+            const tags = [`pool:${pool.id}`, ...blocked.map((t) => `~${t}`)].join(" ");
+            const { body } = await get(`${BASE.e621}/posts.json?limit=1&tags=${encodeURIComponent(tags)}`);
+            const json = parseJson<E621Post[] | { posts?: E621Post[] }>(body, "e621");
+            ok = ((Array.isArray(json) ? json : json?.posts) ?? []).length === 0;
+          } else {
+            ok = (await poolPosts(pool)).every((post) => isAllowed(post, hidden));
+          }
+          remember(pool, ok);
+          result.set(pool.id, { cover, ok });
         } catch {
-          // Couldn't read it: the pool is left out of the list.
+          // Couldn't check it: left out of the list.
         }
-      }),
-    );
+      }
+    } else {
+      for (let i = 0; i < unknown.length; i += 5) {
+        await Promise.all(
+          unknown.slice(i, i + 5).map(async (pool) => {
+            const cover = byId.get(String(pool.postIds[0]));
+            if (!cover) return;
+            try {
+              const ok = (await poolPosts(pool)).every((post) => isAllowed(post, hidden));
+              remember(pool, ok);
+              result.set(pool.id, { cover, ok });
+            } catch {
+              // Couldn't check it: left out of the list.
+            }
+          }),
+        );
+      }
+    }
   }
-  return preview;
+
+  const ids = Object.keys(verdicts.pools);
+  if (ids.length > MAX_VERDICTS) for (const id of ids.slice(0, ids.length - MAX_VERDICTS)) delete verdicts.pools[id];
+  Application.setState(verdicts, verdictKey(site));
+  return result;
 }
 
 /** The posts with these IDs (any order), in one request per 100. */
