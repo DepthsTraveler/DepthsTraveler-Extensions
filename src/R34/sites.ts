@@ -23,7 +23,11 @@ export interface Site {
    * One batch of posts. With beforeId, newest first from just below that post
    * ID and page is ignored: page numbers stop working deep into big tags.
    */
-  search(tags: string[], page: number, sort: SortOrder, beforeId?: number): Promise<PostPage>;
+  search(tags: string[], page: number, sort: SortOrder, beforeId?: number, limit?: number): Promise<PostPage>;
+  /** Most posts one request returns; albums fetch this many at a time. */
+  maxBatch: number;
+  /** Seconds to wait between album requests, for sites that ask for a rate limit. */
+  requestDelay: number;
   getPost(id: string): Promise<BooruPost | undefined>;
 }
 
@@ -179,26 +183,28 @@ function dapiXmlPosts(xml: string, name: string): DapiPost[] {
     .map((el) => $(el).attr() as unknown as DapiPost);
 }
 
-function dapiSite(id: "rule34xxx" | "gelbooru", name: string, base: string, gifTags: string[]): Site {
+function dapiSite(id: "rule34xxx" | "gelbooru", name: string, base: string, gifTags: string[], maxBatch: number): Site {
   const site: Site = {
     id,
     name,
+    maxBatch,
+    requestDelay: 0,
     tagLimit: 40,
     sorts: ["new", "score", "gif"],
     needsKey: true,
-    async search(tags, page, sort, beforeId) {
+    async search(tags, page, sort, beforeId, limit = PAGE_SIZE) {
       const extra = sort === "score" ? ["sort:score:desc", "-video"] : sort === "gif" ? gifTags : [];
       if (beforeId) extra.push(`id:<${beforeId}`);
       checkTagLimit(site, tags, extra);
       const query = withExclusions(tags, extra, site.tagLimit);
       const pid = beforeId ? 0 : page - 1;
-      const posts = await dapiRequest(`limit=${PAGE_SIZE}&pid=${pid}&tags=${encodeURIComponent(query.join(" "))}`);
+      const posts = await dapiRequest(`limit=${limit}&pid=${pid}&tags=${encodeURIComponent(query.join(" "))}`);
       return {
         posts: onlyGifs(
           posts.map((p) => dapiPost(id, p)).filter((p): p is BooruPost => !!p),
           sort,
         ),
-        hasMore: posts.length >= PAGE_SIZE,
+        hasMore: posts.length >= limit,
         lastId: lowestId(posts.map((p) => p.id)),
       };
     },
@@ -277,10 +283,13 @@ function e621Post(post: E621Post): BooruPost | undefined {
 const e621: Site = {
   id: "e621",
   name: "e621",
+  maxBatch: 320,
+  // e621 asks for at most 2 requests a second.
+  requestDelay: 0.5,
   tagLimit: 40,
   sorts: ["new", "score", "gif"],
   needsKey: false,
-  async search(tags, page, sort, beforeId) {
+  async search(tags, page, sort, beforeId, limit = PAGE_SIZE) {
     // Top-scored posts are mostly videos, which Paperback can't show, so
     // videos are left out on e621's side. With no search tags (the home
     // page), Popular means this week's top posts.
@@ -293,14 +302,14 @@ const e621: Site = {
     checkTagLimit(e621, tags, extra);
     const query = withExclusions(tags, [...extra, "-type:webm", "-type:mp4", "-type:swf"], e621.tagLimit);
     const { body } = await get(
-      `https://e621.net/posts.json?limit=${PAGE_SIZE}&page=${beforeId ? `b${beforeId}` : page}&tags=${encodeURIComponent(query.join(" "))}`,
+      `https://e621.net/posts.json?limit=${limit}&page=${beforeId ? `b${beforeId}` : page}&tags=${encodeURIComponent(query.join(" "))}`,
     );
     const json = parseJson<E621Post[] | { posts?: E621Post[]; message?: string; success?: boolean }>(body, "e621");
     if (json && !Array.isArray(json) && json.success === false) throw new Error(`e621: ${json.message ?? "search failed"}`);
     const posts = (Array.isArray(json) ? json : json?.posts) ?? [];
     return {
       posts: onlyGifs(posts.map(e621Post).filter((p): p is BooruPost => !!p), sort),
-      hasMore: posts.length >= PAGE_SIZE,
+      hasMore: posts.length >= limit,
       lastId: lowestId(posts.map((p) => p.id)),
     };
   },
@@ -352,24 +361,26 @@ function danbooruPost(post: DanbooruPost): BooruPost | undefined {
 const danbooru: Site = {
   id: "danbooru",
   name: "Danbooru",
+  maxBatch: 200,
+  requestDelay: 0,
   tagLimit: 2,
   sorts: ["new", "score", "gif"],
   needsKey: false,
-  async search(tags, page, sort, beforeId) {
+  async search(tags, page, sort, beforeId, limit = PAGE_SIZE) {
     // order:rank is Danbooru's "popular right now"; order:score across the
     // whole site times out on their database.
     const extra = sort === "score" ? ["order:rank"] : sort === "gif" ? ["filetype:gif"] : [];
     checkTagLimit(danbooru, tags, extra);
     const query = [...tags, ...extra];
     const { body } = await get(
-      `https://danbooru.donmai.us/posts.json?limit=${PAGE_SIZE}&page=${beforeId ? `b${beforeId}` : page}&tags=${encodeURIComponent(query.join(" "))}`,
+      `https://danbooru.donmai.us/posts.json?limit=${limit}&page=${beforeId ? `b${beforeId}` : page}&tags=${encodeURIComponent(query.join(" "))}`,
     );
     const json = parseJson<DanbooruPost[] | { message?: string }>(body, "Danbooru");
     if (json && !Array.isArray(json)) throw new Error(`Danbooru: ${json.message ?? "search failed"}`);
     const posts = json ?? [];
     return {
       posts: onlyGifs(posts.map(danbooruPost).filter((p): p is BooruPost => !!p), sort),
-      hasMore: posts.length >= PAGE_SIZE,
+      hasMore: posts.length >= limit,
       lastId: lowestId(posts.map((p) => p.id)),
     };
   },
@@ -417,10 +428,12 @@ function pahealPosts(xml: string): BooruPost[] {
 const paheal: Site = {
   id: "paheal",
   name: "rule34.paheal.net",
+  maxBatch: 100,
+  requestDelay: 0,
   tagLimit: 3,
   sorts: ["new", "gif"],
   needsKey: false,
-  async search(tags, page, sort, beforeId) {
+  async search(tags, page, sort, beforeId, limit = PAGE_SIZE) {
     const extra = sort === "gif" ? ["gif"] : [];
     // Deep page numbers send paheal back to the newest posts, so albums page
     // with an id< tag, which counts toward the 3-tag limit.
@@ -428,12 +441,12 @@ const paheal: Site = {
     checkTagLimit(paheal, tags, extra);
     const query = withExclusions(tags, extra, paheal.tagLimit);
     const { body } = await get(
-      `https://rule34.paheal.net/api/danbooru/find_posts?limit=${PAGE_SIZE}&page=${beforeId ? 1 : page}&tags=${encodeURIComponent(query.join(" "))}`,
+      `https://rule34.paheal.net/api/danbooru/find_posts?limit=${limit}&page=${beforeId ? 1 : page}&tags=${encodeURIComponent(query.join(" "))}`,
     );
     const raw = [...body.matchAll(/<post [^>]*?\bid=['"](\d+)['"]/g)].map((m) => m[1]);
     const posts = onlyGifs(pahealPosts(body), sort);
     const count = Number(body.match(/<posts[^>]*count='(\d+)'/)?.[1] ?? 0);
-    const hasMore = beforeId ? raw.length >= PAGE_SIZE : page * PAGE_SIZE < count;
+    const hasMore = beforeId ? raw.length >= limit : page * limit < count;
     return { posts, hasMore, lastId: lowestId(raw) };
   },
   async getPost(id) {
@@ -443,10 +456,10 @@ const paheal: Site = {
 };
 
 export const SITES: Site[] = [
-  dapiSite("rule34xxx", "rule34.xxx", "https://api.rule34.xxx", ["gif", "-video"]),
+  dapiSite("rule34xxx", "rule34.xxx", "https://api.rule34.xxx", ["gif", "-video"], 1000),
   e621,
   danbooru,
-  dapiSite("gelbooru", "Gelbooru", "https://gelbooru.com", ["animated_gif", "-video"]),
+  dapiSite("gelbooru", "Gelbooru", "https://gelbooru.com", ["animated_gif", "-video"], 100),
   paheal,
 ];
 

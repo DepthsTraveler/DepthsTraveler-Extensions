@@ -1,5 +1,5 @@
 import type { BooruPost } from "./models";
-import { getAlbumBatches } from "./settings";
+import { getAlbumPosts } from "./settings";
 import { getSite, type Site, type SortOrder } from "./sites";
 
 /**
@@ -204,13 +204,15 @@ export async function syncAlbum(
   album: Album,
   visible: (posts: BooruPost[]) => BooruPost[],
 ): Promise<AlbumMonth[]> {
-  let budget = getAlbumBatches();
+  // Each request gets as many posts as the site allows; the setting caps
+  // how many posts one refresh loads.
+  const batch = album.site.maxBatch;
+  let budget = Math.max(1, Math.ceil(getAlbumPosts() / batch));
   let requests = 0;
-  const fetch = async (beforeId?: number) => {
-    // e621 asks for at most 2 requests a second; the others are fine with this too.
-    if (requests++ > 0) await Application.sleep(0.6);
-    budget--;
-    return album.site.search(album.tags, 1, album.sort, beforeId);
+  const fetch = async (beforeId?: number, counts = true) => {
+    if (requests++ > 0 && album.site.requestDelay > 0) await Application.sleep(album.site.requestDelay);
+    if (counts) budget--;
+    return album.site.search(album.tags, 1, album.sort, beforeId, batch);
   };
 
   const store = new AlbumStore(mangaId);
@@ -229,7 +231,9 @@ export async function syncAlbum(
     addPosts(store, visible(first.posts), () => true);
   } else if (!index.gap) {
     // New posts since the last refresh, newest first, down to what's loaded.
-    const top = await fetch();
+    // This check doesn't count toward the setting, so every refresh also
+    // loads older posts.
+    const top = await fetch(undefined, false);
     const previousNewest = index.newest;
     addPosts(store, visible(top.posts), (id) => id > previousNewest);
     const topIds = top.posts.map((p) => Number(p.id)).filter(Number.isFinite);
