@@ -1,4 +1,5 @@
 import {
+  type AdvancedSearchForm,
   type Chapter,
   type ChapterDetails,
   CloudflareError,
@@ -22,9 +23,11 @@ import { isAllowed, isExcludedTag, normalize, parseTagList, searchAsksForExclude
 import { MultpornInterceptor } from "./interceptor";
 import { BASE, type ComicInfo, type ListItem, parseComic, parseGallery, parseIndex, parseList } from "./parser";
 import type pbconfig from "./pbconfig";
+import { MultpornSearchForm, type MultpornSearchMeta, sortParams } from "./searchForm";
 import { getHiddenTagsText, getUseOriginals, MultpornSettingsForm } from "./settings";
 
 type MultpornMetadata = { page: number };
+type MultpornQueryMetadata = { search?: MultpornSearchMeta };
 
 /** Where a name typed in search is looked up, and what its page lists. */
 interface Lookup {
@@ -111,8 +114,8 @@ function simple(text: string): string {
 }
 
 /** List pages sort by title unless told otherwise, and page with page=0,N. */
-function listUrl(path: string, page: number): string {
-  return `${BASE}/${path}?sort_by=created&sort_order=DESC&page=0,${page}`;
+function listUrl(path: string, page: number, sort: string): string {
+  return `${BASE}/${path}?${sort}&page=0,${page}`;
 }
 
 const SECTIONS: { id: string; title: string; path: string }[] = [
@@ -272,13 +275,18 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     return SEARCH_MODES;
   }
 
+  async getAdvancedSearchForm(query: SearchQuery<MultpornQueryMetadata>): Promise<AdvancedSearchForm> {
+    return new MultpornSearchForm(query.metadata?.search);
+  }
+
   async getSearchResults(
-    query: SearchQuery<MultpornMetadata>,
+    query: SearchQuery<MultpornQueryMetadata>,
     metadata: MultpornMetadata | undefined,
     sortingOption: SortingOption | undefined,
   ): Promise<PagedResults<SearchResultItem>> {
     const text = (query.title ?? "").trim();
     if (!text || searchAsksForExcluded(text)) return { items: [] };
+    const sort = sortParams(query.metadata?.search);
     const [mode, which] = (sortingOption?.id ?? "section-all").split("-");
     const page = metadata?.page ?? 0;
     let lists: { url: string; keep: string }[];
@@ -290,7 +298,7 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
       rest = wanted.slice(1);
       const first = wanted[0];
       lists = TAG_PAGES.filter((t) => which === "all" || t.id === which).map((t) => ({
-        url: listUrl(`${t.path}/${encodeURIComponent(first)}`, page),
+        url: listUrl(`${t.path}/${encodeURIComponent(first)}`, page, sort),
         keep: t.keep,
       }));
     } else {
@@ -301,7 +309,7 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
       // Comics and gay comics share artist pages: read each page once, keep both.
       const byPath = new Map<string, string[]>();
       for (const { l, path } of found) if (path) byPath.set(path, [...(byPath.get(path) ?? []), l.keep]);
-      lists = [...byPath].flatMap(([path, keeps]) => keeps.map((keep) => ({ url: listUrl(path, page), keep })));
+      lists = [...byPath].flatMap(([path, keeps]) => keeps.map((keep) => ({ url: listUrl(path, page, sort), keep })));
     }
     if (!lists.length) return { items: [] };
 
