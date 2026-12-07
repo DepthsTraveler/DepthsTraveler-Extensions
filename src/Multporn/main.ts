@@ -94,6 +94,7 @@ const TAG_PAGES: { id: string; label: string; path: string; keep: string }[] = [
 
 /** Sort menu entries: "<mode>-<section>". */
 const SEARCH_MODES: SortingOption[] = [
+  { id: "title-all", label: "Title" },
   { id: "section-all", label: "Section: All" },
   ...SECTION_LOOKUPS.map((l) => ({ id: `section-${l.id}`, label: `Section: ${l.label}` })),
   { id: "artist-all", label: "Artist: All" },
@@ -104,6 +105,13 @@ const SEARCH_MODES: SortingOption[] = [
   { id: "tag-all", label: "Tag: All" },
   ...TAG_PAGES.map((t) => ({ id: `tag-${t.id}`, label: `Tag: ${t.label}` })),
 ];
+
+/** Readable kinds of item from the site's own search; anything else (videos, games, pictures) is skipped. */
+const TITLE_KINDS = [/^comics\//, /^hentai_manga\//, /^gay_porn_comics\//, /^mp\d+$/];
+
+/** A title search keeps reading result pages until it has this many comics. */
+const MIN_TITLE_RESULTS = 10;
+const MAX_TITLE_PAGES = 5;
 
 /** Index pages read at most this many pages deep when looking up a name. */
 const MAX_INDEX_PAGES = 15;
@@ -287,6 +295,8 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     const text = (query.title ?? "").trim();
     if (!text || searchAsksForExcluded(text)) return { items: [] };
     const sort = sortParams(query.metadata?.search);
+    const page0 = metadata?.page ?? 0;
+    if ((sortingOption?.id ?? "") === "title-all") return this.titleSearch(text, page0);
     const [mode, which] = (sortingOption?.id ?? "section-all").split("-");
     const page = metadata?.page ?? 0;
     let lists: { url: string; keep: string }[];
@@ -342,6 +352,43 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
         contentRating: ContentRating.ADULT,
       })),
       metadata: pages.some((p) => p.hasNext) ? { page: page + 1 } : undefined,
+    };
+  }
+
+  /**
+   * The site's own search, which matches titles across the whole site. Its
+   * results mix in videos, games, pictures and series pages, so it reads more
+   * result pages until it has enough comics. The site's search has its own
+   * order; the sort in Filters doesn't apply here.
+   */
+  /** Comics already shown for the current title search; the site's pages overlap a little. */
+  private titleShown = { text: "", ids: new Set<string>() };
+
+  private async titleSearch(text: string, page: number): Promise<PagedResults<SearchResultItem>> {
+    if (page === 0 || this.titleShown.text !== text) this.titleShown = { text, ids: new Set() };
+    const shown = this.titleShown.ids;
+    const comics: { item: ListItem; info: ComicInfo }[] = [];
+    let current = page;
+    let more = true;
+    for (let loaded = 0; loaded < MAX_TITLE_PAGES && more; loaded++) {
+      const url = `${BASE}/search?search_api_views_fulltext=${encodeURIComponent(text)}${current > 0 ? `&page=${current}` : ""}`;
+      const { items, hasNext } = parseList(await this.fetchText(url));
+      const fresh = items.filter((item) => TITLE_KINDS.some((k) => k.test(item.path)) && !shown.has(item.path));
+      for (const item of fresh) shown.add(item.path);
+      comics.push(...(await this.readable(fresh)));
+      current++;
+      more = hasNext;
+      if (comics.length >= MIN_TITLE_RESULTS) break;
+    }
+    return {
+      items: comics.map(({ item, info }) => ({
+        mangaId: toMangaId(item.path),
+        imageUrl: item.cover || info.cover,
+        title: info.title || item.title,
+        subtitle: info.authors[0],
+        contentRating: ContentRating.ADULT,
+      })),
+      metadata: more ? { page: current } : undefined,
     };
   }
 
