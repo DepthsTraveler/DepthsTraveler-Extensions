@@ -41,4 +41,6 @@ export interface PostPage {
 
 export type R34Metadata = {
   page: number;
+  /** Search tags after a misspelled tag was fixed on page 1. */
+  tags?: string[];
 };

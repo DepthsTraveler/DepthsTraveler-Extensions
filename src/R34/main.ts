@@ -216,7 +216,25 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
 
   // Home page -----------------------------------------------------------------
 
+  /** Pictures (by MD5) shown by rows of the current home-page load. */
+  private homeShown = new Set<string>();
+  /** Rows that loaded their first page in this home-page load. */
+  private homeRowsLoaded = new Set<string>();
+
+  /** Rows load separately; skip pictures an earlier row already showed. */
+  private notShownYet(posts: BooruPost[]): BooruPost[] {
+    return posts.filter((post) => {
+      if (!post.md5) return true;
+      if (this.homeShown.has(post.md5)) return false;
+      this.homeShown.add(post.md5);
+      return true;
+    });
+  }
+
   async getDiscoverSections(): Promise<DiscoverSection[]> {
+    // A new home-page load: start the repeat check over.
+    this.homeShown.clear();
+    this.homeRowsLoaded.clear();
     const home = new Set(getHomeSites());
     const sorts = new Set(getHomeSorts());
     const sites = SITES.filter((site) => home.has(site.id) && isUsable(site));
@@ -274,9 +292,17 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
       sort = sortOrder;
     }
     const page = metadata?.page ?? 1;
+    // A row asking for its first page again means the home page reloaded.
+    if (page === 1) {
+      if (this.homeRowsLoaded.has(section.id)) {
+        this.homeShown.clear();
+        this.homeRowsLoaded.clear();
+      }
+      this.homeRowsLoaded.add(section.id);
+    }
     const result = await site.search(tags, page, sort, undefined, undefined, sort === "score" ? getPopularWindow() : undefined);
     return {
-      items: this.listVisible(result.posts).map((post) => ({
+      items: this.notShownYet(this.listVisible(result.posts)).map((post) => ({
         type: "simpleCarouselItem",
         mangaId: encodeId(post),
         imageUrl: thumb(post),
@@ -324,17 +350,39 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
 
     const filters = query.metadata?.search ?? defaultSearch();
     const page = metadata?.page ?? 1;
-    // Score and rating filters can leave a page nearly empty; read on.
-    let next: number | undefined = page;
-    const posts: BooruPost[] = [];
+    // Later pages keep the tags the first page settled on.
+    let searchTags = metadata?.tags ?? tags;
+    let next: number | undefined;
+    let posts: BooruPost[] = [];
     let firstVisible: BooruPost | undefined;
-    for (let read = 0; read < MAX_FILL_PAGES && next !== undefined; read++) {
-      const result = await site.search(tags, next, sort);
-      const visible = this.listVisible(result.posts);
-      firstVisible ??= visible[0];
-      posts.push(...visible.filter((post) => passesFilters(filters, post)));
-      next = result.hasMore ? next + 1 : undefined;
-      if (posts.length >= MIN_FILL) break;
+    let foundAny = false;
+    // Score and rating filters can leave a page nearly empty; read on.
+    const read = async () => {
+      next = page;
+      posts = [];
+      firstVisible = undefined;
+      foundAny = false;
+      for (let n = 0; n < MAX_FILL_PAGES && next !== undefined; n++) {
+        const result = await site.search(searchTags, next, sort);
+        foundAny ||= result.posts.length > 0 || !!result.lastId;
+        const visible = this.listVisible(result.posts);
+        firstVisible ??= visible[0];
+        posts.push(...visible.filter((post) => passesFilters(filters, post)));
+        next = result.hasMore ? next + 1 : undefined;
+        if (posts.length >= MIN_FILL) break;
+      }
+    };
+    await read();
+    // Nothing at all: a tag is probably misspelled or shortened. Swap in the
+    // closest real tag and say so on the first result.
+    let fixedFrom: string[] | undefined;
+    if (page === 1 && !metadata?.tags && !foundAny && tags.length) {
+      const fixed = await this.correctTags(site, tags);
+      if (fixed) {
+        fixedFrom = tags;
+        searchTags = fixed;
+        await read();
+      }
     }
     const items: SearchResultItem[] = posts.map((post) => ({
       mangaId: encodeId(post),
@@ -344,17 +392,59 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
       contentRating: post.rating,
     }));
     // First result: the whole search as an album that can go in the library.
-    if (page === 1 && tags.length > 0 && firstVisible) {
-      const album: Album = { site, sort: sort === "gif" ? "gif" : "new", tags };
+    if (page === 1 && searchTags.length > 0 && firstVisible) {
+      const album: Album = { site, sort: sort === "gif" ? "gif" : "new", tags: searchTags };
+      const changed = fixedFrom
+        ?.map((t, i) => (t !== searchTags[i] ? `${pretty(t)} → ${pretty(searchTags[i] ?? "")}` : ""))
+        .filter(Boolean)
+        .join(", ");
       items.unshift({
-        mangaId: albumId(site, album.sort, tags),
+        mangaId: albumId(site, album.sort, searchTags),
         imageUrl: thumb(posts[0] ?? firstVisible),
         title: albumTitle(album),
-        subtitle: "Every post in one place",
+        subtitle: changed ? `Searched instead: ${changed}` : "Every post in one place",
         contentRating: ContentRating.ADULT,
       });
     }
-    return { items, metadata: next !== undefined ? { page: next } : undefined };
+    const corrected = searchTags !== tags ? { tags: searchTags } : {};
+    return { items, metadata: next !== undefined ? { page: next, ...corrected } : undefined };
+  }
+
+  /** Fixed tags found so far, per site: "e621:miku" → "hatsune_miku". */
+  private corrections = new Map<string, string>();
+
+  /**
+   * Each plain tag that finds nothing on its own is replaced with the site's
+   * most-used tag containing it. Undefined when nothing changed.
+   */
+  private async correctTags(site: Site, tags: string[]): Promise<string[] | undefined> {
+    if (!site.suggestTag) return undefined;
+    let changed = false;
+    const out: string[] = [];
+    for (const tag of tags) {
+      // Only plain tags: not exclusions, OR tags, wildcards or metatags.
+      if (/^[-~]|[*:]/.test(tag)) {
+        out.push(tag);
+        continue;
+      }
+      const key = `${site.id}:${tag.toLowerCase()}`;
+      let fixed = this.corrections.get(key);
+      if (fixed === undefined) {
+        const alone = await site.search([tag], 1, "new", undefined, 1).catch(() => undefined);
+        const exists = !!alone && (alone.posts.length > 0 || !!alone.lastId);
+        fixed = exists ? tag : ((await site.suggestTag(tag).catch(() => undefined)) ?? tag);
+        if (searchAsksForExcluded([fixed])) fixed = tag;
+        this.corrections.set(key, fixed);
+      }
+      if (fixed !== tag) changed = true;
+      out.push(fixed);
+    }
+    return changed ? out : undefined;
+  }
+
+  /** Corrections already found, applied without new lookups (All sites, later pages). */
+  private knownCorrections(site: Site, tags: string[]): string[] {
+    return tags.map((t) => this.corrections.get(`${site.id}:${t.toLowerCase()}`) ?? t);
   }
 
   /**
@@ -373,7 +463,16 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     const results = await Promise.all(
       sites.map(async (site) => {
         try {
-          return { site, result: await site.search(tags, page, sort) };
+          let siteTags = this.knownCorrections(site, tags);
+          let result = await site.search(siteTags, page, sort);
+          if (page === 1 && !result.posts.length && !result.lastId && siteTags.length) {
+            const fixed = await this.correctTags(site, siteTags);
+            if (fixed) {
+              siteTags = fixed;
+              result = await site.search(siteTags, page, sort);
+            }
+          }
+          return { site, result };
         } catch {
           return { site, result: { posts: [] as BooruPost[], hasMore: false } };
         }

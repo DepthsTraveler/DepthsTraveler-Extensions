@@ -40,6 +40,8 @@ export interface Site {
   ): Promise<PostPage>;
   /** Artist, character and series tags, for sites whose post lists don't label them. */
   tagTypes?(post: BooruPost): Promise<TagTypes | undefined>;
+  /** The most-used tag containing `word`, for fixing searches that found nothing. */
+  suggestTag?(word: string): Promise<string | undefined>;
   /** A post's variants (children), not counting the post itself. */
   variants?(post: BooruPost): Promise<BooruPost[]>;
   /** Most posts one request returns; albums fetch this many at a time. */
@@ -65,6 +67,85 @@ function shuffle<T>(list: T[]): T[] {
 }
 
 const newestIds = new Map<string, number>();
+
+/** "zelda*" or "*_(pokemon)" as a regex over tag names. */
+function wildcardRegex(pattern: string): RegExp {
+  const body = pattern.toLowerCase().replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${body}$`);
+}
+
+/** The highest count first, keeping only names that `keep` accepts. */
+function byCount(list: { name: string; count: number }[], keep: (name: string) => boolean = () => true): string[] {
+  return list
+    .filter((t) => t.count > 0 && keep(t.name.toLowerCase()))
+    .sort((a, b) => b.count - a.count)
+    .map((t) => t.name);
+}
+
+/** Matches from rule34.xxx-style autocomplete: [{ label: "name (123)", value: "name" }]. */
+async function autocompleteTags(base: string, word: string): Promise<{ name: string; count: number }[]> {
+  const { body } = await get(`${base}/autocomplete.php?q=${encodeURIComponent(word)}`);
+  const list = parseJson<{ label?: string; value?: string }[]>(body, base) ?? [];
+  return list
+    .filter((t) => t.value)
+    .map((t) => ({ name: t.value!, count: Number(t.label?.match(/\((\d+)\)\s*$/)?.[1] ?? 0) }));
+}
+
+/** Tags matching a pattern on dapi sites whose tag API can't sort: read many and sort here. */
+async function dapiPatternTags(base: string, pattern: string, auth = ""): Promise<{ name: string; count: number }[]> {
+  const { body } = await get(
+    `${base}/index.php?page=dapi&s=tag&q=index&limit=1000&name_pattern=${encodeURIComponent(pattern.replace(/\*/g, "%"))}${auth}`,
+  );
+  return [...body.matchAll(/<tag [^>]*>/g)].map((m) => ({
+    name: m[0].match(/name="([^"]*)"/)?.[1]?.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#039;/g, "'") ?? "",
+    count: Number(m[0].match(/count="(\d+)"/)?.[1] ?? 0),
+  }));
+}
+
+const MAX_EXPANSION = 5;
+
+/** "princes_zelda" → words ["princes", "zelda"]: each must appear, in order. */
+function wordsOf(word: string): string[] {
+  return word.toLowerCase().split(/[_\s]+/).filter(Boolean);
+}
+function wordsRegex(words: string[]): RegExp {
+  return new RegExp(words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*"), "i");
+}
+
+/**
+ * For sites that can't search wildcards or OR tags together: one search per
+ * matching tag (the most-used few), merged. Paging by post ID stays exact:
+ * only posts above the highest point any search stopped at are returned, and
+ * the next request starts there.
+ */
+function withWildcards(site: Site, expand: (pattern: string) => Promise<string[]>): void {
+  const plain = site.search.bind(site);
+  site.search = async (tags, page, sort, beforeId, limit, window) => {
+    const index = tags.findIndex((t) => t.includes("*") && !t.startsWith("-"));
+    if (index < 0 || sort === "random") {
+      return sort === "random" && index >= 0 ? plain(tags.filter((_, i) => i !== index), page, sort, beforeId, limit, window) : plain(tags, page, sort, beforeId, limit, window);
+    }
+    if (tags.some((t, i) => i !== index && t.includes("*"))) {
+      throw new Error(`${site.name} can search one wildcard tag at a time.`);
+    }
+    const matches = (await expand(tags[index]!)).slice(0, MAX_EXPANSION);
+    if (!matches.length) return { posts: [], hasMore: false };
+    const pages = await Promise.all(
+      matches.map((tag) => plain(tags.map((t, i) => (i === index ? tag : t)), page, sort, beforeId, limit, window)),
+    );
+    const seen = new Set<string>();
+    const posts = pages
+      .flatMap((p) => p.posts)
+      .filter((p) => (seen.has(p.id) ? false : (seen.add(p.id), true)));
+    const cut = Math.max(0, ...pages.filter((p) => p.hasMore && p.lastId).map((p) => p.lastId!));
+    const kept = sort === "score" ? posts.sort((a, b) => b.score - a.score) : posts.filter((p) => Number(p.id) > cut).sort((a, b) => Number(b.id) - Number(a.id));
+    return {
+      posts: kept,
+      hasMore: pages.some((p) => p.hasMore),
+      lastId: cut || lowestId(pages.map((p) => p.lastId ?? 0).filter(Boolean)),
+    };
+  };
+}
 
 /**
  * Random posts for sites with no random sort: jump to a random spot in the
@@ -273,6 +354,7 @@ interface DapiOptions {
 }
 
 function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], options: DapiOptions): Site {
+  const orGroups = new Map<string, string>();
   const site: Site = {
     id,
     name,
@@ -298,8 +380,14 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
         const since = await firstIdSince(Date.now() - WINDOW_DAYS[window] * 86_400_000);
         if (since) extra.push(`id:>${since}`);
       }
+      // rule34.xxx's own wildcards only work at the end of a tag: others
+      // become an OR group of the most-used matching tags.
+      if (id === "rule34xxx") tags = await Promise.all(tags.map((t) => orGroup(t)));
+      // Each tag inside an OR group counts toward the site's limit; the
+      // server-side exclusions give up that room (the filter still applies here).
+      const grouped = tags.reduce((n, t) => n + (t.startsWith("( ") ? t.split(" ~ ").length - 1 : 0), 0);
       checkTagLimit(site, tags, extra);
-      const query = withExclusions(tags, extra, site.tagLimit);
+      const query = withExclusions(tags, extra, site.tagLimit - grouped);
       // Random: every load is a new draw, so the page number doesn't matter.
       const pid = beforeId || sort === "random" ? 0 : page - 1;
       const posts = await dapiRequest(`limit=${limit}&pid=${pid}&tags=${encodeURIComponent(query.join(" "))}`);
@@ -311,6 +399,24 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
         hasMore: sort === "random" ? posts.length > 0 : posts.length >= limit,
         lastId: lowestId(posts.map((p) => p.id)),
       };
+    },
+    async suggestTag(word) {
+      if (id === "gelbooru") {
+        const { body } = await get(`${base}/index.php?page=autocomplete2&type=tag_query&limit=20&term=${encodeURIComponent(wordsOf(word)[0] ?? word)}`);
+        const list = parseJson<{ value?: string; post_count?: string }[]>(body, name) ?? [];
+        const regex = wordsRegex(wordsOf(word));
+        return byCount(list.map((t) => ({ name: t.value ?? "", count: Number(t.post_count) || 0 })), (n) => regex.test(n))[0];
+      }
+      // Prefix matches for the whole text and its first word, plus any tag
+      // holding every word in order; the most-used one wins.
+      const words = wordsOf(word);
+      const regex = wordsRegex(words);
+      const lists = await Promise.all([
+        autocompleteTags(base, word).catch(() => []),
+        words.length > 1 ? autocompleteTags(base, words[0]!).catch(() => []) : Promise.resolve([]),
+        dapiPatternTags(base, `*${words.join("*")}*`, authParams()).catch(() => []),
+      ]);
+      return byCount(lists.flat(), (name) => regex.test(name))[0];
     },
     async tagTypes(post) {
       return options.tagSource === "tag_info"
@@ -361,6 +467,18 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
     Application.setState(b[0], key);
     registerKey(key);
     return b[0];
+  }
+
+  async function orGroup(tag: string): Promise<string> {
+    if (!tag.includes("*") || tag.startsWith("-") || /^[^*]+\*$/.test(tag)) return tag;
+    let group = orGroups.get(tag);
+    if (!group) {
+      const regex = wildcardRegex(tag);
+      const names = byCount(await dapiPatternTags(base, tag, authParams()), (n) => regex.test(n)).slice(0, 10);
+      group = names.length > 1 ? `( ${names.join(" ~ ")} )` : (names[0] ?? tag);
+      orGroups.set(tag, group);
+    }
+    return group;
   }
 
   /** rule34.xxx: its JSON lists each tag's type when asked for tag_info. */
@@ -518,6 +636,13 @@ const e621: Site = {
       lastId: lowestId(posts.map((p) => p.id)),
     };
   },
+  async suggestTag(word) {
+    const { body } = await get(
+      `https://e621.net/tags.json?limit=5&search%5Border%5D=count&search%5Bname_matches%5D=${encodeURIComponent(`*${wordsOf(word).join("*")}*`)}`,
+    );
+    const list = parseJson<{ name: string; post_count: number }[] | object>(body, "e621");
+    return Array.isArray(list) ? byCount(list.map((t) => ({ name: t.name, count: t.post_count })))[0] : undefined;
+  },
   async tagTypes(post) {
     // e621's newer post format lists tags without categories: look them up
     // (1 artist, 3 series, 4 character).
@@ -630,6 +755,13 @@ const danbooru: Site = {
       lastId: lowestId(posts.map((p) => p.id)),
     };
   },
+  async suggestTag(word) {
+    const { body } = await get(
+      `https://danbooru.donmai.us/tags.json?limit=5&search%5Border%5D=count&search%5Bname_matches%5D=${encodeURIComponent(`*${wordsOf(word).join("*")}*`)}`,
+    );
+    const list = parseJson<{ name: string; post_count: number }[] | object>(body, "Danbooru");
+    return Array.isArray(list) ? byCount(list.map((t) => ({ name: t.name, count: t.post_count })))[0] : undefined;
+  },
   async getPost(id) {
     const { status, body } = await get(`https://danbooru.donmai.us/posts/${encodeURIComponent(id)}.json`);
     if (status === 404) return undefined;
@@ -677,6 +809,13 @@ function pahealPosts(xml: string): BooruPost[] {
     .filter((p): p is BooruPost => !!p && !!p.id);
 }
 
+/** Paheal's autocomplete: tags starting with `word`, with counts. */
+async function pahealTags(word: string): Promise<{ name: string; count: number }[]> {
+  const { body } = await get(`https://rule34.paheal.net/api/internal/autocomplete?s=${encodeURIComponent(word)}`);
+  const json = parseJson<Record<string, { count?: number } | number>>(body, "rule34.paheal.net") ?? {};
+  return Object.entries(json).map(([name, v]) => ({ name, count: typeof v === "number" ? v : Number(v?.count) || 0 }));
+}
+
 const paheal: Site = {
   id: "paheal",
   name: "rule34.paheal.net",
@@ -701,6 +840,12 @@ const paheal: Site = {
     const count = Number(body.match(/<posts[^>]*count='(\d+)'/)?.[1] ?? 0);
     const hasMore = beforeId ? raw.length >= limit : page * limit < count;
     return { posts, hasMore, lastId: lowestId(raw) };
+  },
+  async suggestTag(word) {
+    const words = wordsOf(word);
+    const regex = wordsRegex(words);
+    const lists = await Promise.all([pahealTags(word), words.length > 1 ? pahealTags(words[0]!) : Promise.resolve([])]);
+    return byCount(lists.flat(), (name) => regex.test(name))[0];
   },
   async getPost(id) {
     const { body } = await get(`https://rule34.paheal.net/api/danbooru/find_posts?id=${encodeURIComponent(id)}`);
@@ -792,6 +937,11 @@ const yandere: Site = {
       lastId: lowestId(posts.map((p) => p.id)),
     };
   },
+  async suggestTag(word) {
+    const { body } = await get(`https://yande.re/tag.json?limit=5&order=count&name=${encodeURIComponent(`*${wordsOf(word).join("*")}*`)}`);
+    const list = parseJson<{ name: string; count: number }[]>(body, "yande.re") ?? [];
+    return byCount(list)[0];
+  },
   async getPost(id) {
     const posts = await yandereRequest([`id:${id}`], 1, 1);
     return posts[0] ? yanderePost(posts[0]) : undefined;
@@ -829,6 +979,20 @@ export const SITES: Site[] = [
   }),
   yandere,
 ];
+
+// TBIB and paheal ignore wildcards and can't OR tags: expand them here.
+withWildcards(getSite("tbib"), async (pattern) => {
+  const regex = wildcardRegex(pattern);
+  const prefix = pattern.match(/^([^*]+)\*$/)?.[1];
+  const list = prefix ? await autocompleteTags("https://tbib.org", prefix) : await dapiPatternTags("https://tbib.org", pattern);
+  return byCount(list, (name) => regex.test(name));
+});
+withWildcards(getSite("paheal"), async (pattern) => {
+  const prefix = pattern.match(/^([^*]+)\*$/)?.[1];
+  if (!prefix) throw new Error("rule34.paheal.net can only match the end of a tag, like zelda*.");
+  const regex = wildcardRegex(pattern);
+  return byCount(await pahealTags(prefix), (name) => regex.test(name));
+});
 
 export function getSite(id: string): Site {
   const site = SITES.find((s) => s.id === id);
