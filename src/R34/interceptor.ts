@@ -21,6 +21,21 @@ const API_PATHS = /(\/posts?(\/\d+)?\.json|\/pools(\/\d+)?\.json|page=dapi|\/api
 
 export const USER_AGENT = "R34-Paperback/1.0 (by DepthsTraveler on GitHub)";
 
+const PAHEAL_HOST = /(^|\.)paheal(-cdn)?\.net$/i;
+const PAHEAL_AGENT_KEY = "r34_paheal_agent";
+
+/**
+ * Cloudflare ties a passed check to the browser that passed it. Once you've
+ * passed paheal's check in Paperback, paheal requests use that browser's
+ * user agent so the pass counts.
+ */
+export function setPahealAgent(agent: string): void {
+  Application.setState(agent, PAHEAL_AGENT_KEY);
+}
+function pahealAgent(): string | undefined {
+  return (Application.getState(PAHEAL_AGENT_KEY) as string | undefined) || undefined;
+}
+
 /** Sets headers without leaving a second copy under different capitalization. */
 function withHeaders(headers: Record<string, string> | undefined, overrides: Record<string, string>): Record<string, string> {
   const replaced = new Set(Object.keys(overrides).map((k) => k.toLowerCase()));
@@ -36,10 +51,11 @@ export class R34Interceptor extends PaperbackInterceptor {
     const host = request.url.match(/^https?:\/\/([^/:?#]+)/i)?.[1] ?? "";
     const referer = IMAGE_HOSTS.find(([pattern]) => pattern.test(host))?.[1];
     if (!referer) return request;
+    const agent = (PAHEAL_HOST.test(host) && pahealAgent()) || USER_AGENT;
     if (API_PATHS.test(request.url)) {
-      return { ...request, headers: withHeaders(request.headers, { "user-agent": USER_AGENT }) };
+      return { ...request, headers: withHeaders(request.headers, { "user-agent": agent }) };
     }
-    return { ...request, headers: withHeaders(request.headers, { "user-agent": USER_AGENT, referer }) };
+    return { ...request, headers: withHeaders(request.headers, { "user-agent": agent, referer }) };
   }
 
   override async interceptResponse(_request: Request, _response: Response, data: ArrayBuffer): Promise<ArrayBuffer> {

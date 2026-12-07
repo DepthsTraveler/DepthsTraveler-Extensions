@@ -1,4 +1,4 @@
-import { ContentRating, type Request } from "@paperback/types";
+import { CloudflareError, ContentRating, type Request } from "@paperback/types";
 import { registerKey } from "./savedData";
 import { classifyYandere, ensureYandereTags } from "./yandereTags";
 import * as cheerio from "cheerio";
@@ -817,9 +817,27 @@ const danbooru: Site = {
 // ---------------------------------------------------------------------------
 // rule34.paheal.net: Danbooru-style XML API, 3 tags per search.
 
+/**
+ * Paheal answers with a web page instead of XML when it's showing a
+ * Cloudflare check or an error: say which, so the error is useful.
+ */
+function checkPaheal(status: number, body: string): void {
+  const text = body.trim();
+  if (text.startsWith("<posts") || text.startsWith("<?xml") || text.startsWith("{") || text.startsWith("[")) return;
+  if (/challenges\.cloudflare\.com|just a moment|cf-chl|cf_chl|attention required/i.test(text.slice(0, 6000))) {
+    throw new CloudflareError(
+      { url: "https://rule34.paheal.net/", method: "GET" },
+      "rule34.paheal.net is showing a Cloudflare check. Complete it, then try again.",
+    );
+  }
+  const title = text.match(/<title[^>]*>([^<]*)/i)?.[1]?.replace(/\s+/g, " ").trim();
+  const shown = title || text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "an empty reply";
+  throw new Error(`rule34.paheal.net sent a page instead of results (status ${status}): ${shown}`);
+}
+
 function pahealPosts(xml: string): BooruPost[] {
   if (!xml.trim().startsWith("<posts") && !xml.trim().startsWith("<?xml")) {
-    throw new Error("rule34.paheal.net: search failed. It allows 3 tags per search.");
+    throw new Error("rule34.paheal.net sent something other than search results.");
   }
   const $ = cheerio.load(xml, { xmlMode: true });
   return $("post")
@@ -850,7 +868,9 @@ function pahealPosts(xml: string): BooruPost[] {
 
 /** Paheal's autocomplete: tags starting with `word`, with counts. */
 async function pahealTags(word: string): Promise<{ name: string; count: number }[]> {
-  const { body } = await get(`https://rule34.paheal.net/api/internal/autocomplete?s=${encodeURIComponent(word)}`);
+  const { status, body } = await get(`https://rule34.paheal.net/api/internal/autocomplete?s=${encodeURIComponent(word)}`);
+
+  checkPaheal(status, body);
   const json = parseJson<Record<string, { count?: number } | number>>(body, "rule34.paheal.net") ?? {};
   return Object.entries(json).map(([name, v]) => ({ name, count: typeof v === "number" ? v : Number(v?.count) || 0 }));
 }
@@ -871,9 +891,11 @@ const paheal: Site = {
     if (beforeId) extra.push(`id<${beforeId}`);
     checkTagLimit(paheal, tags, extra);
     const query = withExclusions(tags, extra, paheal.tagLimit);
-    const { body } = await get(
+    const { status, body } = await get(
       `https://rule34.paheal.net/api/danbooru/find_posts?limit=${limit}&page=${beforeId ? 1 : page}&tags=${encodeURIComponent(query.join(" "))}`,
     );
+
+    checkPaheal(status, body);
     const raw = [...body.matchAll(/<post [^>]*?\bid=['"](\d+)['"]/g)].map((m) => m[1]);
     const posts = onlyGifs(pahealPosts(body), sort);
     const count = Number(body.match(/<posts[^>]*count='(\d+)'/)?.[1] ?? 0);
@@ -881,9 +903,11 @@ const paheal: Site = {
     return { posts, hasMore, lastId: lowestId(raw) };
   },
   async postCount(tags) {
-    const { body } = await get(
+    const { status, body } = await get(
       `https://rule34.paheal.net/api/danbooru/find_posts?limit=1&tags=${encodeURIComponent(tags.join(" "))}`,
     );
+
+    checkPaheal(status, body);
     const count = body.match(/<posts[^>]*count='(\d+)'/)?.[1];
     return count === undefined ? undefined : Number(count);
   },
@@ -894,7 +918,9 @@ const paheal: Site = {
     return byCount(lists.flat(), (name) => regex.test(name))[0];
   },
   async getPost(id) {
-    const { body } = await get(`https://rule34.paheal.net/api/danbooru/find_posts?id=${encodeURIComponent(id)}`);
+    const { status, body } = await get(`https://rule34.paheal.net/api/danbooru/find_posts?id=${encodeURIComponent(id)}`);
+
+    checkPaheal(status, body);
     return pahealPosts(body)[0];
   },
 };

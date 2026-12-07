@@ -2,6 +2,9 @@ import {
   type AdvancedSearchForm,
   type Chapter,
   type ChapterDetails,
+  CloudflareError,
+  type Cookie,
+  CookieStorageInterceptor,
   ContentRating,
   type DiscoverSection,
   type DiscoverSectionItem,
@@ -9,6 +12,7 @@ import {
   type ExtensionImpl,
   type Form,
   type PagedResults,
+  type Request,
   type SearchQuery,
   type SearchResultItem,
   type SortingOption,
@@ -74,7 +78,7 @@ import {
   setSiteChecker,
   R34SettingsForm,
 } from "./settings";
-import { R34Interceptor } from "./interceptor";
+import { R34Interceptor, setPahealAgent } from "./interceptor";
 import { getSite, SITES, type Site, type SortOrder } from "./sites";
 
 const SORT_LABELS: Record<SortOrder, string> = { new: "Newest", score: "Popular", gif: "GIFs", random: "Random" };
@@ -193,8 +197,22 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
   /** Pools opened this session, with their posts in order. */
   private pools = new Map<string, { pool: Pool; posts: BooruPost[] }>();
 
+  /** Cookies from a passed Cloudflare check (only paheal has shown one). */
+  private cookies = new CookieStorageInterceptor({ storage: "stateManager" });
+
+  async cloudflareBypassCompleted(request: Request, cookies: Cookie[]): Promise<void> {
+    for (const cookie of cookies) this.cookies.setCookie(cookie);
+    const agent = Object.entries(request.headers ?? {}).find(([k]) => k.toLowerCase() === "user-agent")?.[1];
+    if (agent) setPahealAgent(agent);
+  }
+
+  async saveCloudflareBypassCookies(cookies: Cookie[]): Promise<void> {
+    for (const cookie of cookies) this.cookies.setCookie(cookie);
+  }
+
   async initialise(): Promise<void> {
     this.interceptor.registerInterceptor();
+    this.cookies.registerInterceptor();
   }
 
   /** Hidden tags, artists and series together: on these sites they're all tags. */
@@ -1061,6 +1079,9 @@ const checkSites = async (): Promise<{ name: string; status: string }[]> =>
         return { name: site.name, status: result.posts.length || result.lastId ? "Working" : "No posts came back" };
       } catch (e) {
         const message = (e as Error).message ?? "";
+        if (e instanceof CloudflareError) {
+          return { name: site.name, status: "Cloudflare check: open one of its rows or search it once, and Paperback shows the check" };
+        }
         if (/rejected the user ID or API key/i.test(message)) return { name: site.name, status: "Key rejected" };
         if (/timeout/i.test(message)) return { name: site.name, status: "Not responding" };
         return { name: site.name, status: `Error: ${message.replace(/^[^:]+:\s*/, "").slice(0, 60)}` };
