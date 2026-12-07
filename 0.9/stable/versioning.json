@@ -1,5 +1,5 @@
 {
-  "buildTime": "2026-12-07T07:03:44.794Z",
+  "buildTime": "2026-12-07T08:25:13.938Z",
   "builtWith": {
     "toolchain": "1.0.0-alpha.92",
     "types": "1.0.0-alpha.92"
@@ -41,6 +41,35 @@
         }
       ],
       "id": "LeagueOfComicGeeks"
+    },
+    {
+      "name": "Multporn",
+      "description": "Porn comics and hentai manga from multporn.net.",
+      "version": "1.0.0",
+      "icon": "icon.png",
+      "language": "en",
+      "contentRating": "ADULT",
+      "capabilities": [
+        4,
+        64,
+        1,
+        32,
+        16
+      ],
+      "badges": [
+        {
+          "label": "18+",
+          "textColor": "#FFFFFF",
+          "backgroundColor": "#B00020"
+        }
+      ],
+      "developers": [
+        {
+          "name": "DepthsTraveler",
+          "github": "https://github.com/DepthsTraveler"
+        }
+      ],
+      "id": "Multporn"
     },
     {
       "name": "NovelBuddy",
