@@ -1039,7 +1039,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
   // Settings ----------------------------------------------------------------------
 
   async getSettingsForm(): Promise<Form> {
-    return new R34SettingsForm();
+    return new R34SettingsForm(checkSites);
   }
 }
 
@@ -1049,7 +1049,7 @@ export const R34 = new R34Extension();
  * Settings' Check sites: one small Latest request per site, with the error
  * sorted into something you can act on.
  */
-setSiteChecker(async () =>
+const checkSites = async (): Promise<{ name: string; status: string }[]> =>
   Promise.all(
     SITES.map(async (site) => {
       if (!isUsable(site)) return { name: site.name, status: "Needs API key" };
@@ -1066,5 +1066,5 @@ setSiteChecker(async () =>
         return { name: site.name, status: `Error: ${message.replace(/^[^:]+:\s*/, "").slice(0, 60)}` };
       }
     }),
-  ),
-);
+  );
+setSiteChecker(checkSites);

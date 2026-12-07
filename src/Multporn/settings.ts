@@ -1,4 +1,4 @@
-import { ButtonRow, Form, InputRow, LabelRow, type ListSectionElement, Section, SelectRow, ToggleRow } from "@paperback/types";
+import { ButtonRow, Form, InputRow, type ListSectionElement, Section, SelectRow, ToggleRow } from "@paperback/types";
 import { LANGUAGES } from "./language";
 import { PAGES_OPTIONS, RATING_OPTIONS, STATUS_OPTIONS } from "./filterOptions";
 
@@ -139,6 +139,14 @@ function restoreBackup(code: string): number {
 }
 
 export class MultpornSettingsForm extends Form {
+  private checking = false;
+  private checkError: string | undefined;
+
+  /** main.ts hands over the site check, so the button works whenever this screen opens. */
+  constructor(private readonly checker?: () => Promise<{ name: string; status: string }[]>) {
+    super();
+  }
+
   private newRowKind: RowKind = "tag";
   private newRowOrder = "newest";
   private newRowName = "";
@@ -413,22 +421,37 @@ export class MultpornSettingsForm extends Form {
       {
         id: "status",
         header: "Site Status",
-        footer: this.siteStatus
-          ? "Checked just now. A Cloudflare check means multporn.net wants you to prove you're a person: open any comic and Paperback shows the check."
-          : "Loads the New list and one comic's pages to see whether multporn.net is working.",
+        footer: this.checking
+          ? "Checking… this takes up to 15 seconds."
+          : this.checkError
+            ? this.checkError
+            : this.siteStatus
+              ? `${this.siteStatus.map((row) => `${row.name}: ${row.status}`).join("\n")}\n\nChecked just now. A Cloudflare check means multporn.net wants you to prove you're a person: open any comic and Paperback shows the check.`
+              : "Loads the New list and one comic's pages to see whether multporn.net is working.",
       },
       [
         ButtonRow("status-check", {
-          title: this.siteStatus ? "Check again" : "Check site",
+          title: this.checking ? "Checking…" : this.siteStatus ? "Check again" : "Check site",
           onSelect: Application.Selector(this as MultpornSettingsForm, "onCheckSite"),
         }),
-        ...(this.siteStatus ?? []).map((row, i) => LabelRow(`status-${i}`, { title: row.name, value: row.status })),
       ],
     );
   }
 
   async onCheckSite(): Promise<void> {
-    this.siteStatus = siteChecker ? await siteChecker() : [];
+    // Show that it started right away; the answers can take up to 15 seconds.
+    this.checking = true;
+    this.siteStatus = undefined;
+    this.checkError = undefined;
+    this.reloadForm();
+    const run = this.checker ?? siteChecker;
+    try {
+      if (!run) throw new Error("the check isn't available; close settings and open them again");
+      this.siteStatus = await run();
+    } catch (e) {
+      this.checkError = `The check failed: ${(e as Error).message}`;
+    }
+    this.checking = false;
     this.reloadForm();
   }
 

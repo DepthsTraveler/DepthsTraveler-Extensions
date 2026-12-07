@@ -255,6 +255,14 @@ export function getAlbumPosts(): number {
 }
 
 export class R34SettingsForm extends Form {
+  private checking = false;
+  private checkError: string | undefined;
+
+  /** main.ts hands over the site check, so the button works whenever this screen opens. */
+  constructor(private readonly checker?: () => Promise<{ name: string; status: string }[]>) {
+    super();
+  }
+
   private resetDone = false;
   private newRowSite: SiteId = "rule34xxx";
   private newRowSort = "new";
@@ -654,22 +662,37 @@ export class R34SettingsForm extends Form {
       {
         id: "status",
         header: "Site Status",
-        footer: this.siteStatus
-          ? "Checked just now. Not responding usually means the site is down or busy; try again later."
-          : "Tests each site once and shows whether it works, needs a key, rejected your key, or isn't responding.",
+        footer: this.checking
+          ? "Checking… this takes up to 15 seconds."
+          : this.checkError
+            ? this.checkError
+            : this.siteStatus
+              ? `${this.siteStatus.map((row) => `${row.name}: ${row.status}`).join("\n")}\n\nChecked just now. Not responding usually means the site is down or busy; try again later.`
+              : "Tests each site once and shows whether it works, needs a key, rejected your key, or isn't responding.",
       },
       [
         ButtonRow("status-check", {
-          title: this.siteStatus ? "Check again" : "Check sites",
+          title: this.checking ? "Checking…" : this.siteStatus ? "Check again" : "Check sites",
           onSelect: Application.Selector(this as R34SettingsForm, "onCheckSites"),
         }),
-        ...(this.siteStatus ?? []).map((row, i) => LabelRow(`status-${i}`, { title: row.name, value: row.status })),
       ],
     );
   }
 
   async onCheckSites(): Promise<void> {
-    this.siteStatus = siteChecker ? await siteChecker() : [];
+    // Show that it started right away; the answers can take up to 15 seconds.
+    this.checking = true;
+    this.siteStatus = undefined;
+    this.checkError = undefined;
+    this.reloadForm();
+    const run = this.checker ?? siteChecker;
+    try {
+      if (!run) throw new Error("the check isn't available; close settings and open them again");
+      this.siteStatus = await run();
+    } catch (e) {
+      this.checkError = `The check failed: ${(e as Error).message}`;
+    }
+    this.checking = false;
     this.reloadForm();
   }
 

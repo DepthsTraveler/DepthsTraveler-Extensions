@@ -780,14 +780,14 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
   // Settings ------------------------------------------------------------------------
 
   async getSettingsForm(): Promise<Form> {
-    return new MultpornSettingsForm();
+    return new MultpornSettingsForm(checkSites);
   }
 }
 
 export const Multporn = new MultpornExtension();
 
 /** Settings' Check site: the New list, then one comic's pages. */
-setSiteChecker(async () => {
+const checkSites = async (): Promise<{ name: string; status: string }[]> => {
   const withTimeout = <T,>(work: Promise<T>) =>
     Promise.race([
       work,
@@ -826,4 +826,5 @@ setSiteChecker(async () => {
     { name: "New list", status: list },
     { name: "Comic pages", status: pages },
   ];
-});
+};
+setSiteChecker(checkSites);
