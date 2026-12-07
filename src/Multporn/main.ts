@@ -25,11 +25,14 @@ import { comicLanguage } from "./language";
 import { MultpornInterceptor } from "./interceptor";
 import { BASE, type ComicInfo, type ListItem, parseComic, parseGallery, parseIndex, parseList } from "./parser";
 import type pbconfig from "./pbconfig";
-import { MultpornSearchForm, type MultpornSearchMeta, passesFilters, sortParams } from "./searchForm";
+import { defaultSearch, MultpornSearchForm, type MultpornSearchMeta, passesFilters, sortParams } from "./searchForm";
 import { seriesKey } from "./series";
 import {
   getBuiltinRows,
+  getHiddenArtists,
+  getHiddenSeries,
   getHiddenTagsText,
+  getSharpCovers,
   getLanguage,
   getRowNames,
   getUseOriginals,
@@ -160,6 +163,12 @@ function listUrl(path: string, page: number, sort: string): string {
   return `${BASE}/${path}?${sort}&page=0,${page}`;
 }
 
+/** List cover, swapped for the larger cover size when Sharper covers is on. */
+function coverOf(item: ListItem, info: ComicInfo): string {
+  const cover = item.cover || info.cover;
+  return getSharpCovers() ? cover.replace("/styles/search_comics/", "/styles/taxonomy_comics/") : cover;
+}
+
 /** Short counts for subtitles: 1,973 -> 2K, 29,332,921 -> 29.3M. */
 function shortCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
@@ -180,9 +189,29 @@ const MIN_FILL = 6;
 /** Most parts of one series read for its chapter list. */
 const MAX_PARTS = 30;
 
-/** Home row IDs for custom rows: "row:tag:oral", "row:series:frieren". */
-function rowId(kind: RowKind, name: string): string {
-  return `row:${kind}:${toMangaId(name)}`;
+/** Sorts a custom home row can ask for in brackets: "oral (views)". */
+const ROW_SORTS: Record<string, { sort: string; reverse: boolean; label: string }> = {
+  newest: { sort: "created", reverse: false, label: "" },
+  oldest: { sort: "created", reverse: true, label: "Oldest" },
+  title: { sort: "title", reverse: false, label: "A to Z" },
+  views: { sort: "totalcount", reverse: false, label: "Most viewed" },
+  rating: { sort: "value", reverse: false, label: "Top rated" },
+};
+
+/** "oral (views)" -> name "oral", sort "views". */
+function parseRow(text: string): { name: string; sortKey: string } {
+  const m = text.match(/^(.*?)\s*\((newest|oldest|title|views|rating)\)\s*$/i);
+  return m ? { name: (m[1] ?? "").trim(), sortKey: (m[2] ?? "newest").toLowerCase() } : { name: text.trim(), sortKey: "newest" };
+}
+
+/** Home row IDs for custom rows: "row:tag:views:oral". */
+function rowId(kind: RowKind, sortKey: string, name: string): string {
+  return `row:${kind}:${sortKey}:${toMangaId(name)}`;
+}
+
+/** Tag rows join tags with + and drop them with -: "oral + big tits - futanari". */
+function tagRowQuery(name: string): string {
+  return name.replace(/\s*\+\s*/g, ", ").replace(/\s+-\s*/g, ", -");
 }
 
 const SECTIONS: { id: string; title: string; path: string }[] = [
@@ -265,6 +294,13 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
    */
   private allowed(info: ComicInfo): boolean {
     if (info.tags.length === 0) return false;
+    // Hidden artists and series match from the start of the name.
+    const starts = (names: string[], hidden: string[]) =>
+      hidden.some((h) => {
+        const target = simple(h);
+        return !!target && names.some((n) => simple(n).startsWith(target));
+      });
+    if (starts(info.authors, getHiddenArtists()) || starts(info.sections, getHiddenSeries())) return false;
     return isAllowed(
       info.tags.flatMap((t) => [t.slug, t.name]),
       this.hiddenTags(),
@@ -327,12 +363,17 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
   // Home page -----------------------------------------------------------------------
 
   async getDiscoverSections(): Promise<DiscoverSection[]> {
-    const custom: DiscoverSection[] = (["tag", "series", "artist"] as RowKind[]).flatMap((kind) =>
-      getRowNames(kind).map((name) => ({
-        id: rowId(kind, name),
-        title: kind === "tag" ? `Tag: ${name}` : kind === "artist" ? `Artist: ${name}` : name,
-        type: DiscoverSectionType.simpleCarousel,
-      })),
+    const prefix: Record<RowKind, string> = { tag: "Tag: ", series: "", character: "Character: ", artist: "Artist: " };
+    const custom: DiscoverSection[] = (["tag", "series", "character", "artist"] as RowKind[]).flatMap((kind) =>
+      getRowNames(kind).map((text) => {
+        const { name, sortKey } = parseRow(text);
+        const label = ROW_SORTS[sortKey]?.label;
+        return {
+          id: rowId(kind, sortKey, name),
+          title: `${prefix[kind]}${name}${label ? ` · ${label}` : ""}`,
+          type: DiscoverSectionType.simpleCarousel,
+        };
+      }),
     );
     const builtin = new Set(getBuiltinRows());
     return [
@@ -348,10 +389,14 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     const page = metadata?.page ?? 0;
     let comics: { item: ListItem; info: ComicInfo }[];
     let next: number | undefined;
-    const custom = section.id.match(/^row:(tag|series|artist):(.+)$/);
+    const custom = section.id.match(/^row:(tag|series|character|artist):([a-z]+):(.+)$/);
     if (custom) {
       const mode = custom[1] === "series" ? "section" : (custom[1] as string);
-      const result = await this.listSearch(mode, "all", decodeURIComponent(custom[2] ?? ""), page, sortParams(undefined));
+      const rowSort = ROW_SORTS[custom[2] ?? "newest"] ?? ROW_SORTS.newest;
+      const name = decodeURIComponent(custom[3] ?? "");
+      const text = mode === "tag" ? tagRowQuery(name) : name;
+      const sort = sortParams({ ...defaultSearch(), status: "any", minRating: "0", minPages: "0", sort: rowSort?.sort ?? "created", reverse: rowSort?.reverse ?? false });
+      const result = await this.listSearch(mode, "all", text, page, sort);
       comics = result.comics;
       next = result.next;
     } else {
@@ -365,7 +410,7 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
           items: comics.map(({ item, info }) => ({
             type: "simpleCarouselItem",
             mangaId: toMangaId(item.path),
-            imageUrl: item.cover || info.cover,
+            imageUrl: coverOf(item, info),
             title: info.title || item.title,
             subtitle: stats(info),
             contentRating: ContentRating.ADULT,
@@ -386,7 +431,7 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
       items: comics.map(({ item, info }) => ({
         type: "simpleCarouselItem",
         mangaId: toMangaId(item.path),
-        imageUrl: item.cover || info.cover,
+        imageUrl: coverOf(item, info),
         title: info.title || item.title,
         subtitle: stats(info),
         contentRating: ContentRating.ADULT,
@@ -412,7 +457,7 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
   ): Promise<PagedResults<SearchResultItem>> {
     const text = (query.title ?? "").trim();
     if (!text || searchAsksForExcluded(text)) return { items: [] };
-    const meta = query.metadata?.search;
+    const meta = query.metadata?.search ?? defaultSearch();
     const sort = sortParams(meta);
     const page0 = metadata?.page ?? 0;
     if ((sortingOption?.id ?? "") === "title-all") return this.titleSearch(text, page0, meta);
@@ -421,7 +466,7 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     return {
       items: comics.map(({ item, info }) => ({
         mangaId: toMangaId(item.path),
-        imageUrl: item.cover || info.cover,
+        imageUrl: coverOf(item, info),
         title: info.title || item.title,
         subtitle: stats(info),
         contentRating: ContentRating.ADULT,
@@ -513,6 +558,14 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
       const has = new Set(info.tags.flatMap((t) => [normalize(t.slug), normalize(t.name)]));
       return rest.every((tag) => has.has(tag)) && !without.some((tag) => has.has(tag));
     });
+    // Several lists (e.g. an artist's comics and uploads) are each sorted;
+    // merge them in that order. Date has no number on the page, so it stays per list.
+    if (pages.length > 1) {
+      if (sort.includes("sort_by=title")) comics.sort((a, b) => a.info.title.localeCompare(b.info.title, "en", { sensitivity: "base" }));
+      if (sort.includes("sort_by=totalcount")) comics.sort((a, b) => (b.info.views ?? 0) - (a.info.views ?? 0));
+      if (sort.includes("sort_by=value")) comics.sort((a, b) => (b.info.rating ?? 0) - (a.info.rating ?? 0));
+      if (sort.includes("sort_order=") && /sort_by=(title)&sort_order=DESC|sort_by=(totalcount|value)&sort_order=ASC/.test(sort)) comics.reverse();
+    }
     return { comics, next: pages.some((p) => p.hasNext) ? page + 1 : undefined };
   }
 
@@ -544,7 +597,7 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     return {
       items: comics.map(({ item, info }) => ({
         mangaId: toMangaId(item.path),
-        imageUrl: item.cover || info.cover,
+        imageUrl: coverOf(item, info),
         title: info.title || item.title,
         subtitle: stats(info),
         contentRating: ContentRating.ADULT,

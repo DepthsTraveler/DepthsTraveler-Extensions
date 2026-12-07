@@ -1,4 +1,6 @@
 import { AdvancedSearchForm, Section, SelectRow, ToggleRow, type JSONObject } from "@paperback/types";
+import { PAGES_OPTIONS, RATING_OPTIONS, STATUS_OPTIONS } from "./filterOptions";
+import { getDefaultFilters } from "./settings";
 
 /** The site's list pages sort by these (its sort_by values). */
 export const SORTS = [
@@ -6,26 +8,6 @@ export const SORTS = [
   { id: "title", title: "Title" },
   { id: "totalcount", title: "Views" },
   { id: "value", title: "Rating" },
-];
-
-export const STATUS_OPTIONS = [
-  { id: "any", title: "Any" },
-  { id: "Ongoing", title: "Ongoing" },
-  { id: "Completed", title: "Completed" },
-];
-export const RATING_OPTIONS = [
-  { id: "0", title: "Any" },
-  { id: "3", title: "3 stars and up" },
-  { id: "3.5", title: "3.5 stars and up" },
-  { id: "4", title: "4 stars and up" },
-  { id: "4.5", title: "4.5 stars and up" },
-];
-export const PAGES_OPTIONS = [
-  { id: "0", title: "Any" },
-  { id: "5", title: "5 or more" },
-  { id: "10", title: "10 or more" },
-  { id: "20", title: "20 or more" },
-  { id: "50", title: "50 or more" },
 ];
 
 export interface MultpornSearchMeta extends JSONObject {
@@ -36,7 +18,10 @@ export interface MultpornSearchMeta extends JSONObject {
   minPages: string;
 }
 
-export const DEFAULT_SEARCH: MultpornSearchMeta = { sort: "created", reverse: false, status: "any", minRating: "0", minPages: "0" };
+/** A fresh search: newest first, with the Show only filters from settings. */
+export function defaultSearch(): MultpornSearchMeta {
+  return { sort: "created", reverse: false, ...getDefaultFilters() };
+}
 
 /**
  * Natural direction for each sort: Title A to Z; Date, Views and Rating
@@ -72,30 +57,31 @@ export class MultpornSearchForm extends AdvancedSearchForm {
 
   constructor(meta?: MultpornSearchMeta) {
     super();
-    this.sort = meta?.sort ?? DEFAULT_SEARCH.sort;
-    this.reverse = meta?.reverse ?? DEFAULT_SEARCH.reverse;
-    this.status = meta?.status ?? DEFAULT_SEARCH.status;
-    this.minRating = meta?.minRating ?? DEFAULT_SEARCH.minRating;
-    this.minPages = meta?.minPages ?? DEFAULT_SEARCH.minPages;
+    const start = meta ?? defaultSearch();
+    this.sort = start.sort;
+    this.reverse = start.reverse;
+    this.status = start.status;
+    this.minRating = start.minRating;
+    this.minPages = start.minPages;
   }
 
   async updateStatus(value: string[]): Promise<void> {
-    this.status = value[0] ?? DEFAULT_SEARCH.status;
+    this.status = value[0] ?? "any";
     this.reloadForm();
   }
 
   async updateMinRating(value: string[]): Promise<void> {
-    this.minRating = value[0] ?? DEFAULT_SEARCH.minRating;
+    this.minRating = value[0] ?? "0";
     this.reloadForm();
   }
 
   async updateMinPages(value: string[]): Promise<void> {
-    this.minPages = value[0] ?? DEFAULT_SEARCH.minPages;
+    this.minPages = value[0] ?? "0";
     this.reloadForm();
   }
 
   async updateSort(value: string[]): Promise<void> {
-    this.sort = value[0] ?? DEFAULT_SEARCH.sort;
+    this.sort = value[0] ?? "created";
     this.reloadForm();
   }
 
