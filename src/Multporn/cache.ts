@@ -19,7 +19,7 @@ function bucketOf(path: string): number {
 }
 
 function key(bucket: number): string {
-  return `mp_cache_${bucket}`;
+  return `mp_cache2_${bucket}`;
 }
 
 export class ComicCache {

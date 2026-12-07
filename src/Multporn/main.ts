@@ -25,9 +25,17 @@ import { comicLanguage } from "./language";
 import { MultpornInterceptor } from "./interceptor";
 import { BASE, type ComicInfo, type ListItem, parseComic, parseGallery, parseIndex, parseList } from "./parser";
 import type pbconfig from "./pbconfig";
-import { MultpornSearchForm, type MultpornSearchMeta, sortParams } from "./searchForm";
+import { MultpornSearchForm, type MultpornSearchMeta, passesFilters, sortParams } from "./searchForm";
 import { seriesKey } from "./series";
-import { getHiddenTagsText, getLanguage, getRowNames, getUseOriginals, MultpornSettingsForm, type RowKind } from "./settings";
+import {
+  getBuiltinRows,
+  getHiddenTagsText,
+  getLanguage,
+  getRowNames,
+  getUseOriginals,
+  MultpornSettingsForm,
+  type RowKind,
+} from "./settings";
 
 type MultpornMetadata = { page: number };
 type MultpornQueryMetadata = { search?: MultpornSearchMeta };
@@ -53,6 +61,26 @@ const SECTION_LOOKUPS: Lookup[] = [
     prefix: "gay_porn_comics/",
     index: (_l, page) => `/gay_porn_comics?rule34=2${page ? `&page=${page}` : ""}`,
     keep: "gay_porn_comics/",
+  },
+  {
+    id: "uploads",
+    label: "Uploads",
+    prefix: "user_content/sections/",
+    // One list of every uploads section, about 300 a page.
+    index: (_l, page) => `/user_content/sections${page ? `?page=${page}` : ""}`,
+    keep: "mp",
+  },
+];
+
+const CHARACTER_LOOKUPS: Lookup[] = [
+  // Comic character pages list comics, gay comics and uploads alike.
+  { id: "comics", label: "Comics", prefix: "characters/", index: (l) => `/alphabetical_order_characters/${l}`, keep: "" },
+  {
+    id: "manga",
+    label: "Manga",
+    prefix: "characters_hentai/",
+    index: (_l, page) => `/characters_hentai?r=5${page ? `&page=${page}` : ""}`,
+    keep: "hentai_manga/",
   },
 ];
 
@@ -100,6 +128,9 @@ const SEARCH_MODES: SortingOption[] = [
   { id: "title-all", label: "Title" },
   { id: "section-all", label: "Section: All" },
   ...SECTION_LOOKUPS.map((l) => ({ id: `section-${l.id}`, label: `Section: ${l.label}` })),
+  { id: "character-all", label: "Character: All" },
+  { id: "character-comics", label: "Character: Comics" },
+  { id: "character-manga", label: "Character: Manga" },
   { id: "artist-all", label: "Artist: All" },
   { id: "artist-comics", label: "Artist: Comics" },
   { id: "artist-gay", label: "Artist: Gay" },
@@ -159,7 +190,12 @@ const SECTIONS: { id: string; title: string; path: string }[] = [
   { id: "best", title: "Best", path: "/best?rule34=2" },
   { id: "updated-comics", title: "Updated Comics", path: "/updated_comics" },
   { id: "updated-manga", title: "Updated Manga", path: "/updated_manga" },
+  // A fresh random set on every load; it has no pages, so scrolling just loads another set.
+  { id: "random", title: "Random", path: "/random?rule34=2" },
 ];
+
+/** Scrolling the Random row loads at most this many sets. */
+const MAX_RANDOM_LOADS = 10;
 
 const CHALLENGE_MARKERS = ["cf-chl-", "Just a moment...", "Attention Required! | Cloudflare", "Checking your browser"];
 
@@ -298,7 +334,11 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
         type: DiscoverSectionType.simpleCarousel,
       })),
     );
-    return [...SECTIONS.map((s) => ({ id: s.id, title: s.title, type: DiscoverSectionType.simpleCarousel })), ...custom];
+    const builtin = new Set(getBuiltinRows());
+    return [
+      ...SECTIONS.filter((s) => builtin.has(s.id)).map((s) => ({ id: s.id, title: s.title, type: DiscoverSectionType.simpleCarousel })),
+      ...custom,
+    ];
   }
 
   async getDiscoverSectionItems(
@@ -317,6 +357,22 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     } else {
       const source = SECTIONS.find((s) => s.id === section.id);
       if (!source) return { items: [] };
+      if (source.id === "random") {
+        const { items } = parseList(await this.fetchText(`${BASE}${source.path}`));
+        comics = await this.readable(items);
+        next = page + 1 < MAX_RANDOM_LOADS ? page + 1 : undefined;
+        return {
+          items: comics.map(({ item, info }) => ({
+            type: "simpleCarouselItem",
+            mangaId: toMangaId(item.path),
+            imageUrl: item.cover || info.cover,
+            title: info.title || item.title,
+            subtitle: stats(info),
+            contentRating: ContentRating.ADULT,
+          })),
+          metadata: next !== undefined ? { page: next } : undefined,
+        };
+      }
       comics = [];
       next = page;
       for (let read = 0; read < MAX_FILL_PAGES && next !== undefined; read++) {
@@ -356,11 +412,12 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
   ): Promise<PagedResults<SearchResultItem>> {
     const text = (query.title ?? "").trim();
     if (!text || searchAsksForExcluded(text)) return { items: [] };
-    const sort = sortParams(query.metadata?.search);
+    const meta = query.metadata?.search;
+    const sort = sortParams(meta);
     const page0 = metadata?.page ?? 0;
-    if ((sortingOption?.id ?? "") === "title-all") return this.titleSearch(text, page0);
+    if ((sortingOption?.id ?? "") === "title-all") return this.titleSearch(text, page0, meta);
     const [mode, which] = (sortingOption?.id ?? "section-all").split("-");
-    const { comics, next } = await this.listSearch(mode ?? "section", which ?? "all", text, page0, sort);
+    const { comics, next } = await this.listSearch(mode ?? "section", which ?? "all", text, page0, sort, meta);
     return {
       items: comics.map(({ item, info }) => ({
         mangaId: toMangaId(item.path),
@@ -384,11 +441,12 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     text: string,
     page: number,
     sort: string,
+    meta?: MultpornSearchMeta,
   ): Promise<{ comics: { item: ListItem; info: ComicInfo }[]; next: number | undefined }> {
     const comics: { item: ListItem; info: ComicInfo }[] = [];
     let next: number | undefined = page;
     for (let read = 0; read < MAX_FILL_PAGES && next !== undefined; read++) {
-      const result = await this.listPage(mode, which, text, next, sort);
+      const result = await this.listPage(mode, which, text, next, sort, meta);
       comics.push(...result.comics);
       next = result.next;
       if (comics.length >= MIN_FILL) break;
@@ -402,13 +460,18 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     text: string,
     page: number,
     sort: string,
+    meta?: MultpornSearchMeta,
   ): Promise<{ comics: { item: ListItem; info: ComicInfo }[]; next: number | undefined }> {
     if (!text || searchAsksForExcluded(text)) return { comics: [], next: undefined };
     let lists: { url: string; keep: string }[];
     let rest: string[] = [];
+    let without: string[] = [];
     if (mode === "tag") {
-      // "oral, big tits": list Oral, keep comics that also have Big Tits.
-      const wanted = text.split(",").map(normalize).filter(Boolean);
+      // "oral, big tits, -futanari": list Oral, keep comics that also have
+      // Big Tits, drop any that have Futanari.
+      const terms = text.split(",").map((t) => t.trim()).filter(Boolean);
+      const wanted = terms.filter((t) => !t.startsWith("-")).map(normalize).filter(Boolean);
+      without = terms.filter((t) => t.startsWith("-")).map(normalize).filter(Boolean);
       if (!wanted[0] || wanted.some(isExcludedTag)) return { comics: [], next: undefined };
       rest = wanted.slice(1);
       const first = wanted[0];
@@ -417,7 +480,8 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
         keep: t.keep,
       }));
     } else {
-      const lookups = (mode === "artist" ? ARTIST_LOOKUPS : SECTION_LOOKUPS).filter(
+      const pool = mode === "artist" ? ARTIST_LOOKUPS : mode === "character" ? CHARACTER_LOOKUPS : SECTION_LOOKUPS;
+      const lookups = pool.filter(
         (l) => which === "all" || l.id === which,
       );
       const found = await Promise.all(lookups.map(async (l) => ({ l, path: await this.lookUp(l, text) })));
@@ -444,9 +508,10 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
       return p.items.filter((item) => keeps.some((k) => item.path.startsWith(k)));
     });
     const comics = (await this.readable(items)).filter(({ info }) => {
-      if (!rest.length) return true;
+      if (!passesFilters(meta, info)) return false;
+      if (!rest.length && !without.length) return true;
       const has = new Set(info.tags.flatMap((t) => [normalize(t.slug), normalize(t.name)]));
-      return rest.every((tag) => has.has(tag));
+      return rest.every((tag) => has.has(tag)) && !without.some((tag) => has.has(tag));
     });
     return { comics, next: pages.some((p) => p.hasNext) ? page + 1 : undefined };
   }
@@ -460,7 +525,7 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
   /** Comics already shown for the current title search; the site's pages overlap a little. */
   private titleShown = { text: "", ids: new Set<string>() };
 
-  private async titleSearch(text: string, page: number): Promise<PagedResults<SearchResultItem>> {
+  private async titleSearch(text: string, page: number, meta?: MultpornSearchMeta): Promise<PagedResults<SearchResultItem>> {
     if (page === 0 || this.titleShown.text !== text) this.titleShown = { text, ids: new Set() };
     const shown = this.titleShown.ids;
     const comics: { item: ListItem; info: ComicInfo }[] = [];
@@ -471,7 +536,7 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
       const { items, hasNext } = parseList(await this.fetchText(url));
       const fresh = items.filter((item) => TITLE_KINDS.some((k) => k.test(item.path)) && !shown.has(item.path));
       for (const item of fresh) shown.add(item.path);
-      comics.push(...(await this.readable(fresh)));
+      comics.push(...(await this.readable(fresh)).filter(({ info }) => passesFilters(meta, info)));
       current++;
       more = hasNext;
       if (comics.length >= MIN_TITLE_RESULTS) break;
@@ -617,11 +682,19 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
   async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
     const path = toPath(sourceManga.mangaId);
     const info = await this.loadComic(path);
-    const parts = await this.seriesParts(path, info);
-    const counts: number[] = [];
-    for (let i = 0; i < parts.length; i += 6) {
-      counts.push(...(await Promise.all(parts.slice(i, i + 6).map((p) => this.pageCount(p.info).catch(() => 0)))));
+    const found = await this.seriesParts(path, info);
+    // Read every part fresh, so a part with new pages gets a new chapter ID.
+    const parts: { path: string; info: ComicInfo }[] = [];
+    for (let i = 0; i < found.length; i += 6) {
+      parts.push(
+        ...(await Promise.all(
+          found.slice(i, i + 6).map(async (p) => (p.path === path ? p : { path: p.path, info: await this.comic(p.path, true).catch(() => p.info) })),
+        )),
+      );
     }
+    this.cache.flush();
+    const counts: number[] = [];
+    for (const part of parts) counts.push(part.info.pageCount ?? (await this.pageCount(part.info).catch(() => 0)));
     return parts.map((part, i) => ({
       chapterId: `${toMangaId(part.path)}@${counts[i] ?? 0}`,
       sourceManga,

@@ -28,6 +28,8 @@ export interface ComicInfo {
   rating: number | undefined;
   votes: number | undefined;
   views: number | undefined;
+  /** Pages in the gallery, counted from the page's own list of page thumbnails. */
+  pageCount: number | undefined;
 }
 
 export interface GalleryPage {
@@ -99,6 +101,7 @@ export function parseComic(html: string): ComicInfo {
   const rating = number(plain.match(/Average:\s*([\d.]+)/)?.[1]);
   const votes = number(plain.match(/\(\s*([\d,]+)\s*votes?\s*\)/)?.[1]);
   const views = number(plain.match(/([\d,]+)\s*views\b/)?.[1]);
+  const thumbs = (html.match(/<p class="jb-image">/g) ?? []).length;
   // Unfinished comics are also filed under an "Ongoing" section.
   const sectionLinks = $('.field[class*="group"], .field[class*="field-name-field-section"]').find("a").toArray();
   const ongoing = sectionLinks.some((el) => /\/ongoings?\b/i.test($(el).attr("href") ?? ""));
@@ -125,6 +128,7 @@ export function parseComic(html: string): ComicInfo {
     rating,
     votes,
     views,
+    pageCount: thumbs || undefined,
   };
 }
 
