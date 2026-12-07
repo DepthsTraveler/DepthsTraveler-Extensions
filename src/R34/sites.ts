@@ -183,15 +183,24 @@ function dapiXmlPosts(xml: string, name: string): DapiPost[] {
     .map((el) => $(el).attr() as unknown as DapiPost);
 }
 
-function dapiSite(id: "rule34xxx" | "gelbooru", name: string, base: string, gifTags: string[], maxBatch: number): Site {
+interface DapiOptions {
+  /** Most posts one request returns. */
+  maxBatch: number;
+  /** Read as XML when the site's JSON leaves out file links or dates. */
+  xml: boolean;
+  /** Set for sites that only answer with a user ID and API key. */
+  keySite?: "rule34xxx" | "gelbooru";
+}
+
+function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], options: DapiOptions): Site {
   const site: Site = {
     id,
     name,
-    maxBatch,
+    maxBatch: options.maxBatch,
     requestDelay: 0,
     tagLimit: 40,
     sorts: ["new", "score", "gif"],
-    needsKey: true,
+    needsKey: !!options.keySite,
     async search(tags, page, sort, beforeId, limit = PAGE_SIZE) {
       const extra = sort === "score" ? ["sort:score:desc", "-video"] : sort === "gif" ? gifTags : [];
       if (beforeId) extra.push(`id:<${beforeId}`);
@@ -215,17 +224,20 @@ function dapiSite(id: "rule34xxx" | "gelbooru", name: string, base: string, gifT
   };
 
   async function dapiRequest(params: string): Promise<DapiPost[]> {
-    const credentials = getCredentials(id);
-    if (!credentials) {
-      throw new Error(`${name} needs your user ID and API key. Add them in the R34 extension settings.`);
+    let auth = "";
+    if (options.keySite) {
+      const credentials = getCredentials(options.keySite);
+      if (!credentials) {
+        throw new Error(`${name} needs your user ID and API key. Add them in the R34 extension settings.`);
+      }
+      auth = `&user_id=${encodeURIComponent(credentials.userId)}&api_key=${encodeURIComponent(credentials.apiKey)}`;
     }
-    const auth = `&user_id=${encodeURIComponent(credentials.userId)}&api_key=${encodeURIComponent(credentials.apiKey)}`;
-    const json1 = id === "rule34xxx" ? "" : "json=1&";
+    const json1 = options.xml ? "" : "json=1&";
     const { status, body } = await get(`${base}/index.php?page=dapi&s=post&q=index&${json1}${params}${auth}`);
     if (status === 401 || status === 403) {
       throw new Error(`${name} rejected the user ID or API key. Check them in the R34 extension settings.`);
     }
-    if (id === "rule34xxx") return dapiXmlPosts(body, name);
+    if (options.xml) return dapiXmlPosts(body, name);
     const json = parseJson<DapiPost[] | { post?: DapiPost[] }>(body, name);
     if (!json) return [];
     return Array.isArray(json) ? json : (json.post ?? []);
@@ -456,11 +468,21 @@ const paheal: Site = {
 };
 
 export const SITES: Site[] = [
-  dapiSite("rule34xxx", "rule34.xxx", "https://api.rule34.xxx", ["gif", "-video"], 1000),
+  dapiSite("rule34xxx", "rule34.xxx", "https://api.rule34.xxx", ["gif", "-video"], {
+    maxBatch: 1000,
+    xml: true,
+    keySite: "rule34xxx",
+  }),
   e621,
   danbooru,
-  dapiSite("gelbooru", "Gelbooru", "https://gelbooru.com", ["animated_gif", "-video"], 100),
+  dapiSite("gelbooru", "Gelbooru", "https://gelbooru.com", ["animated_gif", "-video"], {
+    maxBatch: 100,
+    xml: false,
+    keySite: "gelbooru",
+  }),
   paheal,
+  // TBIB needs no key; its JSON leaves out file links and dates, so it's read as XML.
+  dapiSite("tbib", "TBIB", "https://tbib.org", ["gif", "-video"], { maxBatch: 1000, xml: true }),
 ];
 
 export function getSite(id: string): Site {

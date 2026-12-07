@@ -13,6 +13,7 @@ const IMAGE_HOSTS: [RegExp, string][] = [
   [/(^|\.)gelbooru\.com$/i, "https://gelbooru.com/"],
   [/(^|\.)rule34\.xxx$/i, "https://rule34.xxx/"],
   [/(^|\.)paheal(-cdn)?\.net$/i, "https://rule34.paheal.net/"],
+  [/(^|\.)tbib\.org$/i, "https://tbib.org/"],
 ];
 
 const API_PATHS = /(\/posts(\/\d+)?\.json|page=dapi|\/api\/danbooru\/)/i;

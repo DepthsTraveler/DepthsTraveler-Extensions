@@ -16,9 +16,13 @@ const SITE_NAMES: Record<SiteId, string> = {
   danbooru: "Danbooru",
   gelbooru: "Gelbooru",
   paheal: "rule34.paheal.net",
+  tbib: "TBIB",
 };
 
-const DEFAULT_HOME_SITES: SiteId[] = ["rule34xxx", "e621", "danbooru", "gelbooru", "paheal"];
+const DEFAULT_HOME_SITES: SiteId[] = ["rule34xxx", "e621", "danbooru", "gelbooru", "paheal", "tbib"];
+/** Sites that existed when home sites were last saved; sites added since show by default. */
+const HOME_SITES_KNOWN_KEY = "r34_home_sites_known";
+const SITES_BEFORE_KNOWN_KEY: SiteId[] = ["rule34xxx", "e621", "danbooru", "gelbooru", "paheal"];
 
 export interface Credentials {
   userId: string;
@@ -41,7 +45,10 @@ function setCredential(site: SiteId, field: "user" | "key", value: string): void
 
 export function getHomeSites(): SiteId[] {
   const stored = Application.getState(HOME_SITES_KEY) as SiteId[] | undefined;
-  return Array.isArray(stored) ? stored : DEFAULT_HOME_SITES;
+  if (!Array.isArray(stored)) return DEFAULT_HOME_SITES;
+  const known = (Application.getState(HOME_SITES_KNOWN_KEY) as SiteId[] | undefined) ?? SITES_BEFORE_KNOWN_KEY;
+  const added = DEFAULT_HOME_SITES.filter((id) => !known.includes(id) && !stored.includes(id));
+  return [...stored, ...added];
 }
 
 export function getHiddenTagsText(): string {
@@ -149,6 +156,7 @@ export class R34SettingsForm extends Form {
 
   async onHomeSitesChange(value: string[]): Promise<void> {
     Application.setState(value, HOME_SITES_KEY);
+    Application.setState(DEFAULT_HOME_SITES, HOME_SITES_KNOWN_KEY);
   }
 
   async onAlbumPostsChange(value: number): Promise<void> {

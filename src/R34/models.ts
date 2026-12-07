@@ -1,6 +1,6 @@
 import type { ContentRating } from "@paperback/types";
 
-export type SiteId = "rule34xxx" | "e621" | "danbooru" | "gelbooru" | "paheal";
+export type SiteId = "rule34xxx" | "e621" | "danbooru" | "gelbooru" | "paheal" | "tbib";
 
 export interface BooruPost {
   site: SiteId;
