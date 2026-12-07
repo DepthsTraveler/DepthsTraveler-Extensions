@@ -1,4 +1,5 @@
 import { excludedTagList, isAllowed } from "./filter";
+import { ensureYandereTags } from "./yandereTags";
 import type { BooruPost } from "./models";
 import {
   danbooruPost,
@@ -110,6 +111,7 @@ const yanderePoolPosts = new Map<number, YanderePost[]>();
 
 export async function getPool(site: PoolSite, id: number): Promise<Pool | undefined> {
   if (site === "yandere") {
+    await ensureYandereTags();
     const { status, body } = await get(`${BASE.yandere}/pool/show.json?id=${id}`);
     if (status === 404) return undefined;
     const json = parseJson<PoolJson>(body, "yande.re");

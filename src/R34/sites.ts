@@ -1,4 +1,5 @@
 import { ContentRating, type Request } from "@paperback/types";
+import { classifyYandere, ensureYandereTags } from "./yandereTags";
 import * as cheerio from "cheerio";
 import { SERVER_EXCLUSIONS } from "./filter";
 import type { BooruPost, PostPage, SiteId } from "./models";
@@ -533,8 +534,8 @@ const paheal: Site = {
 
 /**
  * yande.re (Moebooru): high-resolution anime art and scans. Posts carry
- * dates, scores and sample images, but not tag types, so titles fall back to
- * the post number. It hosts almost no GIFs, so it has no GIFs sort.
+ * dates, scores and sample images; tag types come from the site's tag
+ * summary. It hosts almost no GIFs, so it has no GIFs sort.
  */
 export interface YanderePost {
   id: number;
@@ -551,16 +552,16 @@ export interface YanderePost {
 export function yanderePost(post: YanderePost): BooruPost | undefined {
   const fileUrl = post.file_url;
   if (!isImage(fileUrl)) return undefined;
+  const tags = splitTags(post.tags);
   return {
     site: "yandere",
     id: String(post.id),
     fileUrl,
     previewUrl: post.preview_url || post.sample_url || fileUrl,
     sampleUrl: post.sample_url || post.jpeg_url || undefined,
-    tags: splitTags(post.tags),
-    artists: [],
-    characters: [],
-    copyrights: [],
+    tags,
+    // Tag types come from the site's tag summary (see yandereTags.ts).
+    ...classifyYandere(tags),
     score: post.score ?? 0,
     rating: ratingFromLetter(post.rating),
     isGif: GIF_FILE.test(fileUrl),
@@ -569,6 +570,7 @@ export function yanderePost(post: YanderePost): BooruPost | undefined {
 }
 
 async function yandereRequest(tags: string[], page: number, limit: number): Promise<YanderePost[]> {
+  await ensureYandereTags();
   const { status, body } = await get(
     `https://yande.re/post.json?limit=${limit}&page=${page}&tags=${encodeURIComponent(tags.join(" "))}`,
   );
