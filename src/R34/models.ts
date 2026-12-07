@@ -8,6 +8,8 @@ export interface BooruPost {
   /** Full-size image. */
   fileUrl: string;
   previewUrl: string;
+  /** The site's mid-size version (about 850 px), when it has one. */
+  sampleUrl?: string;
   /** All tags, flat. */
   tags: string[];
   artists: string[];

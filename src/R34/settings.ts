@@ -1,9 +1,53 @@
-import { Form, InputRow, LabelRow, Section, SelectRow, StepperRow, type ListSectionElement } from "@paperback/types";
+import { Form, InputRow, LabelRow, Section, SelectRow, StepperRow, ToggleRow, type ListSectionElement } from "@paperback/types";
+import { RATING_OPTIONS, SCORE_OPTIONS } from "./filterOptions";
 import type { SiteId } from "./models";
 
 const HOME_SITES_KEY = "r34_home_sites";
 const HIDDEN_TAGS_KEY = "r34_hidden_tags";
 const ALBUM_POSTS_KEY = "r34_album_posts";
+const HOME_ROWS_KEY = "r34_home_rows";
+const HOME_SORTS_KEY = "r34_home_sorts";
+const HIDDEN_ARTISTS_KEY = "r34_hidden_artists";
+const HIDDEN_SERIES_KEY = "r34_hidden_series";
+const SHARP_KEY = "r34_sharp_thumbnails";
+const DEFAULT_FILTERS_KEY = "r34_default_filters";
+
+export const BUILTIN_SORTS = [
+  { id: "score", title: "Popular" },
+  { id: "new", title: "Latest" },
+  { id: "gif", title: "GIFs" },
+];
+
+/** Which of each site's rows (Popular, Latest, GIFs) show on the home page. */
+export function getHomeSorts(): string[] {
+  const stored = Application.getState(HOME_SORTS_KEY) as string[] | undefined;
+  return Array.isArray(stored) ? stored : BUILTIN_SORTS.map((s) => s.id);
+}
+
+/** Custom home rows as typed, e.g. "e621: dragon (score)". */
+export function getHomeRows(): string[] {
+  const text = (Application.getState(HOME_ROWS_KEY) as string | undefined) ?? "";
+  return text.split(",").map((t) => t.trim()).filter(Boolean);
+}
+
+export function getHiddenArtistsText(): string {
+  return (Application.getState(HIDDEN_ARTISTS_KEY) as string | undefined) ?? "";
+}
+
+export function getHiddenSeriesText(): string {
+  return (Application.getState(HIDDEN_SERIES_KEY) as string | undefined) ?? "";
+}
+
+/** Thumbnails from the site's mid-size image instead of the small preview. */
+export function getSharpThumbnails(): boolean {
+  return (Application.getState(SHARP_KEY) as boolean | undefined) ?? false;
+}
+
+/** Filters every search starts with. */
+export function getDefaultFilters(): { minScore: string; rating: string } {
+  const stored = Application.getState(DEFAULT_FILTERS_KEY) as { minScore?: string; rating?: string } | undefined;
+  return { minScore: stored?.minScore ?? "0", rating: stored?.rating ?? "any" };
+}
 
 /** One album refresh loads up to this many posts, in steps of 500. */
 const ALBUM_POSTS_STEP = 500;
@@ -67,7 +111,7 @@ export class R34SettingsForm extends Form {
         {
           id: "home",
           header: "Home Page",
-          footer: "rule34.xxx and Gelbooru only show once their API key is added below.",
+          footer: "rule34.xxx and Gelbooru only show once their API key is added below. Your rows: separate rows with commas, and start each with a site and a colon, e.g. e621: dragon -feral (score), danbooru: frieren. Sorts in brackets are new, score and gif; without a site the first one on the home page is used.",
         },
         [
           SelectRow("home-sites", {
@@ -77,6 +121,58 @@ export class R34SettingsForm extends Form {
             maxItemCount: DEFAULT_HOME_SITES.length,
             options: DEFAULT_HOME_SITES.map((id) => ({ id, title: SITE_NAMES[id] })),
             onValueChange: Application.Selector(this as R34SettingsForm, "onHomeSitesChange"),
+          }),
+          SelectRow("home-sorts", {
+            title: "Rows for each site",
+            value: getHomeSorts(),
+            minItemCount: 0,
+            maxItemCount: BUILTIN_SORTS.length,
+            options: BUILTIN_SORTS,
+            onValueChange: Application.Selector(this as R34SettingsForm, "onHomeSortsChange"),
+          }),
+          InputRow("home-rows", {
+            title: "Your rows",
+            value: getHomeRows().join(", "),
+            onValueChange: Application.Selector(this as R34SettingsForm, "onHomeRowsChange"),
+          }),
+        ],
+      ),
+      Section(
+        {
+          id: "thumbnails",
+          header: "Thumbnails",
+          footer: "Sharper thumbnails load each post's mid-size image (about 850 pixels) instead of the small preview. Slower on cellular. rule34.paheal.net has no mid-size image and keeps its preview.",
+        },
+        [
+          ToggleRow("sharp", {
+            title: "Sharper thumbnails",
+            value: getSharpThumbnails(),
+            onValueChange: Application.Selector(this as R34SettingsForm, "onSharpChange"),
+          }),
+        ],
+      ),
+      Section(
+        {
+          id: "default-filters",
+          header: "Default Search Filters",
+          footer: "Every search starts with these. You can still change them in Filters for one search.",
+        },
+        [
+          SelectRow("default-score", {
+            title: "Score",
+            value: [getDefaultFilters().minScore],
+            options: SCORE_OPTIONS,
+            minItemCount: 1,
+            maxItemCount: 1,
+            onValueChange: Application.Selector(this as R34SettingsForm, "onDefaultScoreChange"),
+          }),
+          SelectRow("default-rating", {
+            title: "Rating",
+            value: [getDefaultFilters().rating],
+            options: RATING_OPTIONS,
+            minItemCount: 1,
+            maxItemCount: 1,
+            onValueChange: Application.Selector(this as R34SettingsForm, "onDefaultRatingChange"),
           }),
         ],
       ),
@@ -91,14 +187,24 @@ export class R34SettingsForm extends Form {
       Section(
         {
           id: "hidden",
-          header: "Hidden Tags",
-          footer: "Posts with any of these tags are never shown. Separate tags with spaces.",
+          header: "Hidden",
+          footer: "Posts with any of these tags, by any of these artists, or from any of these series are never shown. Separate names with spaces and write them as the sites do, with underscores: ai_generated, sonic_the_hedgehog.",
         },
         [
           InputRow("hidden-tags", {
             title: "Tags",
             value: getHiddenTagsText(),
             onValueChange: Application.Selector(this as R34SettingsForm, "onHiddenTagsChange"),
+          }),
+          InputRow("hidden-artists", {
+            title: "Artists",
+            value: getHiddenArtistsText(),
+            onValueChange: Application.Selector(this as R34SettingsForm, "onHiddenArtistsChange"),
+          }),
+          InputRow("hidden-series", {
+            title: "Series",
+            value: getHiddenSeriesText(),
+            onValueChange: Application.Selector(this as R34SettingsForm, "onHiddenSeriesChange"),
           }),
         ],
       ),
@@ -162,6 +268,34 @@ export class R34SettingsForm extends Form {
   async onAlbumPostsChange(value: number): Promise<void> {
     Application.setState(value, ALBUM_POSTS_KEY);
     this.reloadForm();
+  }
+
+  async onHomeSortsChange(value: string[]): Promise<void> {
+    Application.setState(value, HOME_SORTS_KEY);
+  }
+
+  async onHomeRowsChange(value: string): Promise<void> {
+    Application.setState(value, HOME_ROWS_KEY);
+  }
+
+  async onSharpChange(value: boolean): Promise<void> {
+    Application.setState(value, SHARP_KEY);
+  }
+
+  async onHiddenArtistsChange(value: string): Promise<void> {
+    Application.setState(value, HIDDEN_ARTISTS_KEY);
+  }
+
+  async onHiddenSeriesChange(value: string): Promise<void> {
+    Application.setState(value, HIDDEN_SERIES_KEY);
+  }
+
+  async onDefaultScoreChange(value: string[]): Promise<void> {
+    Application.setState({ ...getDefaultFilters(), minScore: value[0] ?? "0" }, DEFAULT_FILTERS_KEY);
+  }
+
+  async onDefaultRatingChange(value: string[]): Promise<void> {
+    Application.setState({ ...getDefaultFilters(), rating: value[0] ?? "any" }, DEFAULT_FILTERS_KEY);
   }
 
   async onHiddenTagsChange(value: string): Promise<void> {
