@@ -20,31 +20,91 @@ import {
 } from "@paperback/types";
 import { isAllowed, isExcludedTag, normalize, parseTagList, searchAsksForExcluded } from "./filter";
 import { MultpornInterceptor } from "./interceptor";
-import { BASE, type ComicInfo, type ListItem, parseComic, parseGallery, parseList } from "./parser";
+import { BASE, type ComicInfo, type ListItem, parseComic, parseGallery, parseIndex, parseList } from "./parser";
 import type pbconfig from "./pbconfig";
 import { getHiddenTagsText, getUseOriginals, MultpornSettingsForm } from "./settings";
 
 type MultpornMetadata = { page: number };
 
-/** Sections of the site, by the start of an item's address. */
-const KINDS: { id: string; label: string; matches: (path: string) => boolean; tagPath?: string }[] = [
-  { id: "comics", label: "Comics", matches: (p) => p.startsWith("comics/"), tagPath: "category" },
-  { id: "manga", label: "Manga", matches: (p) => p.startsWith("hentai_manga/"), tagPath: "category_hentai" },
-  { id: "gay", label: "Gay", matches: (p) => p.startsWith("gay_porn_comics/"), tagPath: "category_gay" },
-  { id: "uploads", label: "Uploads", matches: (p) => /^mp\d+$/.test(p) },
+/** Where a name typed in search is looked up, and what its page lists. */
+interface Lookup {
+  id: string;
+  label: string;
+  /** Address start of the pages this looks up, e.g. "manga/" for manga series. */
+  prefix: string;
+  /** Index pages to find a name on: one per first letter, or one list of everything. */
+  index: (letter: string, page: number) => string;
+  /** Only comics whose address starts with this are kept from the looked-up page. */
+  keep: string;
+}
+
+const SECTION_LOOKUPS: Lookup[] = [
+  { id: "comics", label: "Comics", prefix: "comics/", index: (l) => `/alphabetical_order_comics/${l}`, keep: "comics/" },
+  { id: "manga", label: "Manga", prefix: "manga/", index: (l) => `/alphabetical_order_manga/${l}`, keep: "hentai_manga/" },
+  {
+    id: "gay",
+    label: "Gay",
+    prefix: "gay_porn_comics/",
+    index: (_l, page) => `/gay_porn_comics?rule34=2${page ? `&page=${page}` : ""}`,
+    keep: "gay_porn_comics/",
+  },
 ];
 
-/** Sort menu entries: "title-<kind>" searches names, "tag-<kind>" lists everything with a tag. */
+const ARTIST_LOOKUPS: Lookup[] = [
+  // Comics and gay comics share artist pages.
+  {
+    id: "comics",
+    label: "Comics",
+    prefix: "authors_comics/",
+    index: (l, page) => `/alphabetical_order_authors/${l}${page ? `?page=${page}` : ""}`,
+    keep: "comics/",
+  },
+  {
+    id: "gay",
+    label: "Gay",
+    prefix: "authors_comics/",
+    index: (l, page) => `/alphabetical_order_authors/${l}${page ? `?page=${page}` : ""}`,
+    keep: "gay_porn_comics/",
+  },
+  {
+    id: "manga",
+    label: "Manga",
+    prefix: "authors_hentai_comics/",
+    index: (l, page) => `/authors_hentai/alphabetical/${l}${page ? `?page=${page}` : ""}`,
+    keep: "hentai_manga/",
+  },
+];
+
+const TAG_PAGES: { id: string; label: string; path: string; keep: string }[] = [
+  { id: "comics", label: "Comics", path: "category", keep: "comics/" },
+  { id: "manga", label: "Manga", path: "category_hentai", keep: "hentai_manga/" },
+  { id: "gay", label: "Gay", path: "category_gay", keep: "gay_porn_comics/" },
+];
+
+/** Sort menu entries: "<mode>-<section>". */
 const SEARCH_MODES: SortingOption[] = [
-  { id: "title-all", label: "Title: All" },
-  ...KINDS.map((k) => ({ id: `title-${k.id}`, label: `Title: ${k.label}` })),
+  { id: "section-all", label: "Section: All" },
+  ...SECTION_LOOKUPS.map((l) => ({ id: `section-${l.id}`, label: `Section: ${l.label}` })),
+  { id: "artist-all", label: "Artist: All" },
+  { id: "artist-comics", label: "Artist: Comics" },
+  { id: "artist-gay", label: "Artist: Gay" },
+  { id: "artist-manga", label: "Author: Manga" },
   { id: "tag-all", label: "Tag: All" },
-  ...KINDS.filter((k) => k.tagPath).map((k) => ({ id: `tag-${k.id}`, label: `Tag: ${k.label}` })),
+  ...TAG_PAGES.map((t) => ({ id: `tag-${t.id}`, label: `Tag: ${t.label}` })),
 ];
 
-/** A title search keeps reading pages until it has this many matches for the chosen section. */
-const MIN_RESULTS = 10;
-const MAX_PAGES_PER_LOAD = 5;
+/** Index pages read at most this many pages deep when looking up a name. */
+const MAX_INDEX_PAGES = 15;
+
+/** Lowercase letters and digits only, for comparing names. */
+function simple(text: string): string {
+  return text.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]/g, "");
+}
+
+/** List pages sort by title unless told otherwise, and page with page=0,N. */
+function listUrl(path: string, page: number): string {
+  return `${BASE}/${path}?sort_by=created&sort_order=DESC&page=0,${page}`;
+}
 
 const SECTIONS: { id: string; title: string; path: string }[] = [
   { id: "new", title: "New", path: "/new?rule34=2" },
@@ -210,73 +270,101 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
   ): Promise<PagedResults<SearchResultItem>> {
     const text = (query.title ?? "").trim();
     if (!text || searchAsksForExcluded(text)) return { items: [] };
-    const [mode, kindId] = (sortingOption?.id ?? "title-all").split("-");
-    const kinds = kindId === "all" ? KINDS : KINDS.filter((k) => k.id === kindId);
+    const [mode, which] = (sortingOption?.id ?? "section-all").split("-");
     const page = metadata?.page ?? 0;
-    const result = mode === "tag" ? await this.tagSearch(text, kinds, page) : await this.titleSearch(text, kinds, page);
+    let lists: { url: string; keep: string }[];
+    let rest: string[] = [];
+    if (mode === "tag") {
+      // "oral, big tits": list Oral, keep comics that also have Big Tits.
+      const wanted = text.split(",").map(normalize).filter(Boolean);
+      if (!wanted[0] || wanted.some(isExcludedTag)) return { items: [] };
+      rest = wanted.slice(1);
+      const first = wanted[0];
+      lists = TAG_PAGES.filter((t) => which === "all" || t.id === which).map((t) => ({
+        url: listUrl(`${t.path}/${encodeURIComponent(first)}`, page),
+        keep: t.keep,
+      }));
+    } else {
+      const lookups = (mode === "artist" ? ARTIST_LOOKUPS : SECTION_LOOKUPS).filter(
+        (l) => which === "all" || l.id === which,
+      );
+      const found = await Promise.all(lookups.map(async (l) => ({ l, path: await this.lookUp(l, text) })));
+      // Comics and gay comics share artist pages: read each page once, keep both.
+      const byPath = new Map<string, string[]>();
+      for (const { l, path } of found) if (path) byPath.set(path, [...(byPath.get(path) ?? []), l.keep]);
+      lists = [...byPath].flatMap(([path, keeps]) => keeps.map((keep) => ({ url: listUrl(path, page), keep })));
+    }
+    if (!lists.length) return { items: [] };
+
+    const pages = await Promise.all(
+      [...new Set(lists.map((l) => l.url))].map(async (url) => {
+        try {
+          return { url, ...parseList(await this.fetchText(url)) };
+        } catch (e) {
+          // No such tag, series or artist in this section (the site answers 404).
+          if (e instanceof CloudflareError) throw e;
+          return { url, items: [] as ListItem[], hasNext: false };
+        }
+      }),
+    );
+    const items = pages.flatMap((p) => {
+      const keeps = lists.filter((l) => l.url === p.url).map((l) => l.keep);
+      return p.items.filter((item) => keeps.some((k) => item.path.startsWith(k)));
+    });
+    const comics = (await this.readable(items)).filter(({ info }) => {
+      if (!rest.length) return true;
+      const has = new Set(info.tags.flatMap((t) => [normalize(t.slug), normalize(t.name)]));
+      return rest.every((tag) => has.has(tag));
+    });
     return {
-      items: result.comics.map(({ item, info }) => ({
+      items: comics.map(({ item, info }) => ({
         mangaId: toMangaId(item.path),
         imageUrl: item.cover || info.cover,
         title: info.title || item.title,
         subtitle: info.authors[0],
         contentRating: ContentRating.ADULT,
       })),
-      metadata: result.next !== undefined ? { page: result.next } : undefined,
+      metadata: pages.some((p) => p.hasNext) ? { page: page + 1 } : undefined,
     };
   }
 
-  /** The site's own search, narrowed to the chosen sections. */
-  private async titleSearch(
-    text: string,
-    kinds: typeof KINDS,
-    page: number,
-  ): Promise<{ comics: { item: ListItem; info: ComicInfo }[]; next: number | undefined }> {
-    const comics: { item: ListItem; info: ComicInfo }[] = [];
-    let current = page;
-    for (let loaded = 0; loaded < MAX_PAGES_PER_LOAD; loaded++) {
-      const url = `${BASE}/search?search_api_views_fulltext=${encodeURIComponent(text)}${current > 0 ? `&page=${current}` : ""}`;
-      const { items, hasNext } = parseList(await this.fetchText(url));
-      const wanted = items.filter((item) => kinds.some((k) => k.matches(item.path)));
-      comics.push(...(await this.readable(wanted)));
-      current++;
-      if (!hasNext) return { comics, next: undefined };
-      if (comics.length >= MIN_RESULTS) break;
-    }
-    return { comics, next: current };
-  }
+  /** Name lookups already made this session, e.g. "manga/|frieren" -> "manga/frieren_beyond_journeys_end". */
+  private lookups = new Map<string, string | undefined>();
 
   /**
-   * Everything carrying a tag, from the site's tag pages. "oral" opens the
-   * Oral tag page; "oral, big tits" opens Oral and keeps comics that also
-   * have Big Tits.
+   * Finds the series or artist page for a typed name using the site's A to Z
+   * index: an exact name wins, then names starting with it, then names
+   * containing it, the shortest first. "frieren" finds "Frieren: Beyond
+   * Journey's End".
    */
-  private async tagSearch(
-    text: string,
-    kinds: typeof KINDS,
-    page: number,
-  ): Promise<{ comics: { item: ListItem; info: ComicInfo }[]; next: number | undefined }> {
-    const wanted = text.split(",").map(normalize).filter(Boolean);
-    const [first, ...rest] = wanted;
-    if (!first || wanted.some(isExcludedTag)) return { comics: [], next: undefined };
-    const sources = kinds.filter((k) => k.tagPath);
-    const pages = await Promise.all(
-      sources.map(async (k) => {
-        try {
-          return parseList(await this.fetchText(`${BASE}/${k.tagPath}/${encodeURIComponent(first)}${page > 0 ? `?page=${page}` : ""}`));
-        } catch (e) {
-          // No such tag in this section (the site answers 404).
-          if (e instanceof CloudflareError) throw e;
-          return { items: [], hasNext: false };
+  private async lookUp(lookup: Lookup, text: string): Promise<string | undefined> {
+    const target = simple(text);
+    if (!target) return undefined;
+    const key = `${lookup.prefix}|${lookup.index("A", 0)}|${target}`;
+    if (this.lookups.has(key)) return this.lookups.get(key);
+    const first = target[0] ?? "a";
+    const letter = /[a-z]/.test(first) ? first.toUpperCase() : first;
+    let best: { path: string; rank: number; length: number } | undefined;
+    for (let page = 0; page < MAX_INDEX_PAGES; page++) {
+      let index: { items: { path: string; name: string }[]; hasNext: boolean };
+      try {
+        index = parseIndex(await this.fetchText(`${BASE}${lookup.index(letter, page)}`), lookup.prefix);
+      } catch (e) {
+        if (e instanceof CloudflareError) throw e;
+        break;
+      }
+      for (const { path, name } of index.items) {
+        const n = simple(name);
+        const rank = n === target ? 0 : n.startsWith(target) ? 1 : n.includes(target) ? 2 : -1;
+        if (rank < 0) continue;
+        if (!best || rank < best.rank || (rank === best.rank && n.length < best.length)) {
+          best = { path, rank, length: n.length };
         }
-      }),
-    );
-    const items = pages.flatMap((p) => p.items).filter((item) => sources.some((k) => k.matches(item.path)));
-    const comics = (await this.readable(items)).filter(({ info }) => {
-      const has = new Set(info.tags.flatMap((t) => [normalize(t.slug), normalize(t.name)]));
-      return rest.every((tag) => has.has(tag));
-    });
-    return { comics, next: pages.some((p) => p.hasNext) ? page + 1 : undefined };
+      }
+      if (best?.rank === 0 || !index.hasNext) break;
+    }
+    this.lookups.set(key, best?.path);
+    return best?.path;
   }
 
   // Comics --------------------------------------------------------------------------

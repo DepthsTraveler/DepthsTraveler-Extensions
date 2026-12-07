@@ -103,3 +103,20 @@ export function parseGallery(xml: string): GalleryPage[] {
     })
     .filter((p) => p.large);
 }
+
+/** Named links on an index page (series or artists) whose address starts with prefix. */
+export function parseIndex(html: string, prefix: string): { items: { path: string; name: string }[]; hasNext: boolean } {
+  const $ = cheerio.load(html);
+  const items: { path: string; name: string }[] = [];
+  const seen = new Set<string>();
+  $(".view-content a[href]").each((_, el) => {
+    const href = ($(el).attr("href") ?? "").split("?")[0] ?? "";
+    const name = $(el).text().trim();
+    if (!name || !href.startsWith(`/${prefix}`)) return;
+    const path = href.slice(1);
+    if (path.split("/").length !== 2 || seen.has(path)) return;
+    seen.add(path);
+    items.push({ path, name });
+  });
+  return { items, hasNext: $(".pager-next a").length > 0 };
+}
