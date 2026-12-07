@@ -55,7 +55,8 @@ export function parseComic(html: string): ComicInfo {
   const $ = cheerio.load(html);
   const title = $("h1#page-title").text().trim() || $("title").text().split("|")[0]?.trim() || "";
   const tags: { slug: string; name: string }[] = [];
-  $('.field[class*="field-name-field-"][class*="categor"] a[href]').each((_, el) => {
+  // Comics and manga keep tags in a *category* field, gay comics in field-gay-tags.
+  $('.field[class*="field-name-field-"][class*="categor"] a[href], .field[class*="field-name-field-"][class*="-tags"] a[href]').each((_, el) => {
     const href = $(el).attr("href") ?? "";
     const slug = href.match(/^\/category[a-z_]*\/([^/?#]+)/)?.[1];
     if (slug) tags.push({ slug: decodeURIComponent(slug), name: $(el).text().trim() });

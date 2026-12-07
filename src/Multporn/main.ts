@@ -14,16 +14,37 @@ import {
   type Request,
   type SearchQuery,
   type SearchResultItem,
+  type SortingOption,
   type SourceManga,
   type TagSection,
 } from "@paperback/types";
-import { isAllowed, parseTagList, searchAsksForExcluded } from "./filter";
+import { isAllowed, isExcludedTag, normalize, parseTagList, searchAsksForExcluded } from "./filter";
 import { MultpornInterceptor } from "./interceptor";
 import { BASE, type ComicInfo, type ListItem, parseComic, parseGallery, parseList } from "./parser";
 import type pbconfig from "./pbconfig";
 import { getHiddenTagsText, getUseOriginals, MultpornSettingsForm } from "./settings";
 
 type MultpornMetadata = { page: number };
+
+/** Sections of the site, by the start of an item's address. */
+const KINDS: { id: string; label: string; matches: (path: string) => boolean; tagPath?: string }[] = [
+  { id: "comics", label: "Comics", matches: (p) => p.startsWith("comics/"), tagPath: "category" },
+  { id: "manga", label: "Manga", matches: (p) => p.startsWith("hentai_manga/"), tagPath: "category_hentai" },
+  { id: "gay", label: "Gay", matches: (p) => p.startsWith("gay_porn_comics/"), tagPath: "category_gay" },
+  { id: "uploads", label: "Uploads", matches: (p) => /^mp\d+$/.test(p) },
+];
+
+/** Sort menu entries: "title-<kind>" searches names, "tag-<kind>" lists everything with a tag. */
+const SEARCH_MODES: SortingOption[] = [
+  { id: "title-all", label: "Title: All" },
+  ...KINDS.map((k) => ({ id: `title-${k.id}`, label: `Title: ${k.label}` })),
+  { id: "tag-all", label: "Tag: All" },
+  ...KINDS.filter((k) => k.tagPath).map((k) => ({ id: `tag-${k.id}`, label: `Tag: ${k.label}` })),
+];
+
+/** A title search keeps reading pages until it has this many matches for the chosen section. */
+const MIN_RESULTS = 10;
+const MAX_PAGES_PER_LOAD = 5;
 
 const SECTIONS: { id: string; title: string; path: string }[] = [
   { id: "new", title: "New", path: "/new?rule34=2" },
@@ -94,7 +115,12 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     return parseTagList(getHiddenTagsText());
   }
 
+  /**
+   * Picture albums and some comics carry no tags at all, so the filter has
+   * nothing to check; those are left out.
+   */
   private allowed(info: ComicInfo): boolean {
+    if (info.tags.length === 0) return false;
     return isAllowed(
       info.tags.flatMap((t) => [t.slug, t.name]),
       this.hiddenTags(),
@@ -173,26 +199,84 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
 
   // Search --------------------------------------------------------------------------
 
+  async getSortingOptions(): Promise<SortingOption[]> {
+    return SEARCH_MODES;
+  }
+
   async getSearchResults(
     query: SearchQuery<MultpornMetadata>,
     metadata: MultpornMetadata | undefined,
+    sortingOption: SortingOption | undefined,
   ): Promise<PagedResults<SearchResultItem>> {
     const text = (query.title ?? "").trim();
     if (!text || searchAsksForExcluded(text)) return { items: [] };
+    const [mode, kindId] = (sortingOption?.id ?? "title-all").split("-");
+    const kinds = kindId === "all" ? KINDS : KINDS.filter((k) => k.id === kindId);
     const page = metadata?.page ?? 0;
-    const url = `${BASE}/search?search_api_views_fulltext=${encodeURIComponent(text)}${page > 0 ? `&page=${page}` : ""}`;
-    const { items, hasNext } = parseList(await this.fetchText(url));
-    const comics = await this.readable(items);
+    const result = mode === "tag" ? await this.tagSearch(text, kinds, page) : await this.titleSearch(text, kinds, page);
     return {
-      items: comics.map(({ item, info }) => ({
+      items: result.comics.map(({ item, info }) => ({
         mangaId: toMangaId(item.path),
         imageUrl: item.cover || info.cover,
         title: info.title || item.title,
         subtitle: info.authors[0],
         contentRating: ContentRating.ADULT,
       })),
-      metadata: hasNext ? { page: page + 1 } : undefined,
+      metadata: result.next !== undefined ? { page: result.next } : undefined,
     };
+  }
+
+  /** The site's own search, narrowed to the chosen sections. */
+  private async titleSearch(
+    text: string,
+    kinds: typeof KINDS,
+    page: number,
+  ): Promise<{ comics: { item: ListItem; info: ComicInfo }[]; next: number | undefined }> {
+    const comics: { item: ListItem; info: ComicInfo }[] = [];
+    let current = page;
+    for (let loaded = 0; loaded < MAX_PAGES_PER_LOAD; loaded++) {
+      const url = `${BASE}/search?search_api_views_fulltext=${encodeURIComponent(text)}${current > 0 ? `&page=${current}` : ""}`;
+      const { items, hasNext } = parseList(await this.fetchText(url));
+      const wanted = items.filter((item) => kinds.some((k) => k.matches(item.path)));
+      comics.push(...(await this.readable(wanted)));
+      current++;
+      if (!hasNext) return { comics, next: undefined };
+      if (comics.length >= MIN_RESULTS) break;
+    }
+    return { comics, next: current };
+  }
+
+  /**
+   * Everything carrying a tag, from the site's tag pages. "oral" opens the
+   * Oral tag page; "oral, big tits" opens Oral and keeps comics that also
+   * have Big Tits.
+   */
+  private async tagSearch(
+    text: string,
+    kinds: typeof KINDS,
+    page: number,
+  ): Promise<{ comics: { item: ListItem; info: ComicInfo }[]; next: number | undefined }> {
+    const wanted = text.split(",").map(normalize).filter(Boolean);
+    const [first, ...rest] = wanted;
+    if (!first || wanted.some(isExcludedTag)) return { comics: [], next: undefined };
+    const sources = kinds.filter((k) => k.tagPath);
+    const pages = await Promise.all(
+      sources.map(async (k) => {
+        try {
+          return parseList(await this.fetchText(`${BASE}/${k.tagPath}/${encodeURIComponent(first)}${page > 0 ? `?page=${page}` : ""}`));
+        } catch (e) {
+          // No such tag in this section (the site answers 404).
+          if (e instanceof CloudflareError) throw e;
+          return { items: [], hasNext: false };
+        }
+      }),
+    );
+    const items = pages.flatMap((p) => p.items).filter((item) => sources.some((k) => k.matches(item.path)));
+    const comics = (await this.readable(items)).filter(({ info }) => {
+      const has = new Set(info.tags.flatMap((t) => [normalize(t.slug), normalize(t.name)]));
+      return rest.every((tag) => has.has(tag));
+    });
+    return { comics, next: pages.some((p) => p.hasNext) ? page + 1 : undefined };
   }
 
   // Comics --------------------------------------------------------------------------
