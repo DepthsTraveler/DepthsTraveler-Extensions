@@ -1,5 +1,5 @@
 {
-  "buildTime": "2026-12-07T09:37:51.072Z",
+  "buildTime": "2026-12-07T09:46:21.567Z",
   "builtWith": {
     "toolchain": "1.0.0-alpha.92",
     "types": "1.0.0-alpha.92"
@@ -45,7 +45,7 @@
     {
       "name": "Multporn",
       "description": "Porn comics and hentai manga from multporn.net.",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "icon": "icon.png",
       "language": "en",
       "contentRating": "ADULT",
