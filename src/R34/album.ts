@@ -1,5 +1,6 @@
 import type { BooruPost } from "./models";
 import { registerAlbum, setAlbumClearer } from "./savedData";
+import { SITES } from "./sites";
 import { getAlbumPosts } from "./settings";
 import { getSite, type Site, type SortOrder } from "./sites";
 
@@ -12,9 +13,14 @@ import { getSite, type Site, type SortOrder } from "./sites";
  * over several refreshes, so no single refresh runs long enough to time out.
  */
 export interface Album {
+  /** For an All-sites album, a placeholder: its posts come from each home site. */
   site: Site;
   sort: SortOrder;
   tags: string[];
+  /** Keep only posts scoring at least this. */
+  minScore?: number;
+  /** Posts from every home site, one set of months. */
+  allSites?: boolean;
 }
 
 /**
@@ -38,8 +44,17 @@ interface AlbumIndex {
   filter?: string;
 }
 
-/** A post in a saved month: [post ID, file URL]. */
-type SavedPost = [number, string];
+/**
+ * A post in a saved month: [post ID, file URL, upload time in seconds, MD5].
+ * The MD5 is saved only when the file name doesn't hold it (TBIB). Posts
+ * saved before 2.3.0 have only the first two.
+ */
+export type SavedPost = [number, string, number?, string?];
+
+/** The file's MD5, for spotting the same picture on two sites. */
+export function savedMd5(post: SavedPost): string | undefined {
+  return post[3] ?? post[1].match(/([0-9a-f]{32})/i)?.[1]?.toLowerCase();
+}
 
 /** Version 2 kept everything in one value, which broke on big tags. */
 interface AlbumStateV2 {
@@ -66,8 +81,14 @@ function encodeTags(tags: string[]): string {
   );
 }
 
-export function albumId(site: Site, sort: SortOrder, tags: string[]): string {
-  return `${PREFIX}${site.id}:${sort}:${encodeTags(tags)}`;
+export function albumId(site: Site | "all", sort: SortOrder, tags: string[], minScore?: number): string {
+  const score = minScore && minScore > 0 ? `:${minScore}` : "";
+  return `${PREFIX}${site === "all" ? "all" : site.id}:${sort}:${encodeTags(tags)}${score}`;
+}
+
+/** Saved posts of one site's part of an All-sites album. */
+export function allSitesPartId(mangaId: string, site: Site): string {
+  return `${mangaId}@${site.id}`;
 }
 
 export function isAlbumId(mangaId: string): boolean {
@@ -75,15 +96,18 @@ export function isAlbumId(mangaId: string): boolean {
 }
 
 export function parseAlbumId(mangaId: string): Album {
-  const [siteId, sort, encoded] = mangaId.slice(PREFIX.length).split(":");
+  const [siteId, sort, encoded, score] = mangaId.slice(PREFIX.length).split(":");
   if (!siteId || !sort || encoded === undefined) throw new Error("This album link isn't valid.");
   const tags = decodeURIComponent(encoded).split(/\s+/).filter(Boolean);
-  return { site: getSite(siteId), sort: sort as SortOrder, tags };
+  const minScore = Number(score) > 0 ? Number(score) : undefined;
+  if (siteId === "all") return { site: getSite("e621"), sort: sort as SortOrder, tags, minScore, allSites: true };
+  return { site: getSite(siteId), sort: sort as SortOrder, tags, minScore };
 }
 
 export function albumTitle(album: Album): string {
   const kind = album.sort === "gif" ? "GIFs" : "Album";
-  return `${kind}: ${album.tags.join(" ")} (${album.site.name})`;
+  const score = album.minScore ? `, ${album.minScore}+` : "";
+  return `${kind}: ${album.tags.join(" ")}${score} (${album.allSites ? "All sites" : album.site.name})`;
 }
 
 function monthKey(time: number): string {
@@ -205,7 +229,9 @@ function addPosts(store: AlbumStore, posts: BooruPost[], keep: (id: number) => b
     // Posts without a date (rare) go with the post before them.
     const time = post.createdAt ?? lastTime ?? Date.now();
     lastTime = time;
-    store.add(monthKey(time), [id, post.fileUrl]);
+    const saved: SavedPost = [id, post.fileUrl, Math.round(time / 1000)];
+    if (post.md5 && !post.fileUrl.toLowerCase().includes(post.md5)) saved.push(post.md5);
+    store.add(monthKey(time), saved);
   }
 }
 
@@ -218,11 +244,12 @@ export async function syncAlbum(
   album: Album,
   visible: (posts: BooruPost[]) => BooruPost[],
   filterKey = "",
+  maxPosts = getAlbumPosts(),
 ): Promise<AlbumMonth[]> {
   // Each request gets as many posts as the site allows; the setting caps
   // how many posts one refresh loads.
   const batch = album.site.maxBatch;
-  let budget = Math.max(1, Math.ceil(getAlbumPosts() / batch));
+  let budget = Math.max(1, Math.ceil(maxPosts / batch));
   let requests = 0;
   const fetch = async (beforeId?: number, counts = true) => {
     if (requests++ > 0 && album.site.requestDelay > 0) await Application.sleep(album.site.requestDelay);
@@ -235,7 +262,8 @@ export async function syncAlbum(
   if (store.index && (store.index.filter ?? "") !== filterKey) store.clear();
   let index = store.index;
   if (!index) {
-    registerAlbum(mangaId);
+    // An All-sites album's parts are cleared with the album itself.
+    if (!mangaId.includes("@")) registerAlbum(mangaId);
     const first = await fetch();
     const ids = first.posts.map((p) => Number(p.id)).filter(Number.isFinite);
     index = {
@@ -311,6 +339,19 @@ export function loadAlbumMonth(mangaId: string, chapterId: string, newestFirst =
   return posts.length ? [...posts].sort((a, b) => (newestFirst ? b[0] - a[0] : a[0] - b[0])).map(([, url]) => url) : undefined;
 }
 
+/** One month's saved posts as stored, or undefined if not loaded. */
+export function loadAlbumPosts(mangaId: string, month: string): SavedPost[] | undefined {
+  const store = new AlbumStore(mangaId);
+  if (!store.index?.months[month]) return undefined;
+  return store.month(month);
+}
+
+/** An album's months from what's saved, without fetching anything. */
+export function savedMonths(mangaId: string): AlbumMonth[] {
+  const index = new AlbumStore(mangaId).index;
+  return index ? monthsOf(index) : [];
+}
+
 export function albumProgress(mangaId: string): AlbumProgress | undefined {
   const index = new AlbumStore(mangaId).index;
   if (!index) return undefined;
@@ -337,4 +378,9 @@ export function formatMonth(month: AlbumMonth): string {
   return `${MONTH_NAMES[month.monthNumber - 1] ?? "?"} ${month.year}`;
 }
 
-setAlbumClearer((mangaId) => new AlbumStore(mangaId).clear());
+setAlbumClearer((mangaId) => {
+  new AlbumStore(mangaId).clear();
+  if (mangaId.startsWith(`${PREFIX}all:`)) {
+    for (const site of SITES) new AlbumStore(allSitesPartId(mangaId, site)).clear();
+  }
+});

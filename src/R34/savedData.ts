@@ -9,11 +9,11 @@ const REGISTRY_KEY = "r34_saved_registry";
 const FIXED_KEYS = ["r34_pool_checks_e621", "r34_pool_checks_danbooru", "r34_pool_checks_yandere"];
 const MAX_ENTRIES = 2000;
 
-type Registry = { keys: string[]; albums: string[] };
+type Registry = { keys: string[]; albums: string[]; titles?: Record<string, string> };
 
 function load(): Registry {
   const stored = Application.getState(REGISTRY_KEY) as Registry | undefined;
-  return { keys: stored?.keys ?? [], albums: stored?.albums ?? [] };
+  return { keys: stored?.keys ?? [], albums: stored?.albums ?? [], titles: stored?.titles ?? {} };
 }
 
 /** Remembers a key to clear later (e.g. a day's Popular marker). */
@@ -25,11 +25,24 @@ export function registerKey(key: string): void {
 }
 
 /** Remembers an album so its saved posts can be cleared later. */
-export function registerAlbum(mangaId: string): void {
+export function registerAlbum(mangaId: string, title?: string): void {
   const r = load();
-  if (r.albums.includes(mangaId)) return;
-  r.albums = [...r.albums, mangaId].slice(-MAX_ENTRIES);
+  const known = r.albums.includes(mangaId);
+  if (known && (!title || r.titles?.[mangaId] === title)) return;
+  if (!known) r.albums = [...r.albums, mangaId].slice(-MAX_ENTRIES);
+  if (title) r.titles = { ...r.titles, [mangaId]: title };
   Application.setState(r, REGISTRY_KEY);
+}
+
+/** Albums opened so far, newest first, with titles when known. */
+export function registeredAlbums(): { id: string; title: string }[] {
+  const r = load();
+  return [...r.albums].reverse().map((id) => ({ id, title: r.titles?.[id] ?? id }));
+}
+
+/** Deletes one album's saved posts; it reloads from the start on its next refresh. */
+export function clearOneAlbum(mangaId: string): void {
+  clearAlbum?.(mangaId);
 }
 
 /** Album clearing lives in album.ts; it registers itself here to avoid an import loop. */

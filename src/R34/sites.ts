@@ -40,6 +40,8 @@ export interface Site {
   ): Promise<PostPage>;
   /** Artist, character and series tags, for sites whose post lists don't label them. */
   tagTypes?(post: BooruPost): Promise<TagTypes | undefined>;
+  /** How many posts a search has on the site, when it can say cheaply. */
+  postCount?(tags: string[]): Promise<number | undefined>;
   /** The most-used tag containing `word`, for fixing searches that found nothing. */
   suggestTag?(word: string): Promise<string | undefined>;
   /** A post's variants (children), not counting the post itself. */
@@ -400,6 +402,14 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
         lastId: lowestId(posts.map((p) => p.id)),
       };
     },
+    async postCount(tags) {
+      // limit=0 returns just the count in the XML header.
+      const { body } = await get(
+        `${base}/index.php?page=dapi&s=post&q=index&limit=0&tags=${encodeURIComponent(tags.join(" "))}${authParams()}`,
+      );
+      const count = body.match(/<posts[^>]*\bcount="(\d+)"/)?.[1];
+      return count === undefined ? undefined : Number(count);
+    },
     async suggestTag(word) {
       if (id === "gelbooru") {
         const { body } = await get(`${base}/index.php?page=autocomplete2&type=tag_query&limit=20&term=${encodeURIComponent(wordsOf(word)[0] ?? word)}`);
@@ -636,6 +646,13 @@ const e621: Site = {
       lastId: lowestId(posts.map((p) => p.id)),
     };
   },
+  async postCount(tags) {
+    // e621 has no post count for searches; one plain tag's count is on the tag.
+    if (tags.length !== 1 || /^[-~]|[*:]/.test(tags[0]!)) return undefined;
+    const { body } = await get(`https://e621.net/tags.json?search%5Bname%5D=${encodeURIComponent(tags[0]!)}`);
+    const list = parseJson<{ post_count: number }[] | object>(body, "e621");
+    return Array.isArray(list) ? list[0]?.post_count : undefined;
+  },
   async suggestTag(word) {
     const { body } = await get(
       `https://e621.net/tags.json?limit=5&search%5Border%5D=count&search%5Bname_matches%5D=${encodeURIComponent(`*${wordsOf(word).join("*")}*`)}`,
@@ -755,6 +772,11 @@ const danbooru: Site = {
       lastId: lowestId(posts.map((p) => p.id)),
     };
   },
+  async postCount(tags) {
+    const { body } = await get(`https://danbooru.donmai.us/counts/posts.json?tags=${encodeURIComponent(tags.join(" "))}`);
+    const count = parseJson<{ counts?: { posts?: number } }>(body, "Danbooru")?.counts?.posts;
+    return typeof count === "number" ? count : undefined;
+  },
   async suggestTag(word) {
     const { body } = await get(
       `https://danbooru.donmai.us/tags.json?limit=5&search%5Border%5D=count&search%5Bname_matches%5D=${encodeURIComponent(`*${wordsOf(word).join("*")}*`)}`,
@@ -840,6 +862,13 @@ const paheal: Site = {
     const count = Number(body.match(/<posts[^>]*count='(\d+)'/)?.[1] ?? 0);
     const hasMore = beforeId ? raw.length >= limit : page * limit < count;
     return { posts, hasMore, lastId: lowestId(raw) };
+  },
+  async postCount(tags) {
+    const { body } = await get(
+      `https://rule34.paheal.net/api/danbooru/find_posts?limit=1&tags=${encodeURIComponent(tags.join(" "))}`,
+    );
+    const count = body.match(/<posts[^>]*count='(\d+)'/)?.[1];
+    return count === undefined ? undefined : Number(count);
   },
   async suggestTag(word) {
     const words = wordsOf(word);
@@ -936,6 +965,11 @@ const yandere: Site = {
       hasMore: posts.length >= limit,
       lastId: lowestId(posts.map((p) => p.id)),
     };
+  },
+  async postCount(tags) {
+    const { body } = await get(`https://yande.re/post.xml?limit=1&tags=${encodeURIComponent(tags.join(" "))}`);
+    const count = body.match(/<posts[^>]*\bcount="(\d+)"/)?.[1];
+    return count === undefined ? undefined : Number(count);
   },
   async suggestTag(word) {
     const { body } = await get(`https://yande.re/tag.json?limit=5&order=count&name=${encodeURIComponent(`*${wordsOf(word).join("*")}*`)}`);

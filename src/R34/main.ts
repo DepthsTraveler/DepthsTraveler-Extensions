@@ -14,18 +14,27 @@ import {
   type SortingOption,
   type SourceManga,
   type TagSection,
+  type UpdateManager,
 } from "@paperback/types";
 import {
   type Album,
   albumId,
   albumProgress,
   albumTitle,
+  allSitesPartId,
+  type AlbumMonth,
   formatMonth,
   isAlbumId,
   loadAlbumMonth,
+  loadAlbumPosts,
   parseAlbumId,
+  savedMd5,
+  savedMonths,
+  type SavedPost,
   syncAlbum,
 } from "./album";
+import { registerAlbum, registeredAlbums } from "./savedData";
+import { previewFromFile } from "./thumbs";
 import { isAllowed, parseTagList, searchAsksForExcluded } from "./filter";
 import type { BooruPost, R34Metadata } from "./models";
 import type pbconfig from "./pbconfig";
@@ -55,6 +64,8 @@ import {
   getAlbumFilters,
   getDefaultFilters,
   getAlbumNewestFirst,
+  getAlbumPosts,
+  getAlbumsFeed,
   getHideSeen,
   getHideVariants,
   getHomeSorts,
@@ -255,13 +266,18 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
         type: DiscoverSectionType.simpleCarousel,
       })),
     );
-    return [...custom, ...builtin];
+    const feed =
+      getAlbumsFeed() && registeredAlbums().some((a) => !a.id.includes("@"))
+        ? [{ id: "albums-feed", title: "Your Albums: New Posts", type: DiscoverSectionType.simpleCarousel }]
+        : [];
+    return [...feed, ...custom, ...builtin];
   }
 
   async getDiscoverSectionItems(
     section: DiscoverSection,
     metadata: R34Metadata | undefined,
   ): Promise<PagedResults<DiscoverSectionItem>> {
+    if (section.id === "albums-feed") return { items: this.albumsFeed() };
     const custom = section.id.match(/^row:([a-z0-9]+):([a-z]+):(.*)$/);
     let site: Site;
     let sort: SortOrder;
@@ -372,6 +388,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
         if (posts.length >= MIN_FILL) break;
       }
     };
+    const counting = page === 1 && tags.length ? this.countFor(site, tags) : Promise.resolve(undefined);
     await read();
     // Nothing at all: a tag is probably misspelled or shortened. Swap in the
     // closest real tag and say so on the first result.
@@ -393,21 +410,43 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     }));
     // First result: the whole search as an album that can go in the library.
     if (page === 1 && searchTags.length > 0 && firstVisible) {
-      const album: Album = { site, sort: sort === "gif" ? "gif" : "new", tags: searchTags };
       const changed = fixedFrom
         ?.map((t, i) => (t !== searchTags[i] ? `${pretty(t)} → ${pretty(searchTags[i] ?? "")}` : ""))
         .filter(Boolean)
         .join(", ");
-      items.unshift({
-        mangaId: albumId(site, album.sort, searchTags),
-        imageUrl: thumb(posts[0] ?? firstVisible),
-        title: albumTitle(album),
-        subtitle: changed ? `Searched instead: ${changed}` : "Every post in one place",
-        contentRating: ContentRating.ADULT,
-      });
+      // The count is for the typed tags; after a fix it's looked up again.
+      const count = fixedFrom ? await this.countFor(site, searchTags) : await counting;
+      const total = count !== undefined ? `${count.toLocaleString("en-US")} posts` : "Every post in one place";
+      const cover = thumb(posts[0] ?? firstVisible);
+      items.unshift(...this.albumEntries(site, sort, searchTags, filters, cover, changed ? `${total} · Searched instead: ${changed}` : total));
     }
     const corrected = searchTags !== tags ? { tags: searchTags } : {};
     return { items, metadata: next !== undefined ? { page: next, ...corrected } : undefined };
+  }
+
+  /**
+   * The Album entries that lead search results: the whole search, and with a
+   * Score filter set, an album that keeps only posts scoring that much.
+   */
+  private albumEntries(
+    site: Site | "all",
+    sort: SortOrder,
+    tags: string[],
+    filters: R34SearchMeta,
+    cover: string,
+    subtitle: string,
+  ): SearchResultItem[] {
+    const albumSort: SortOrder = sort === "gif" ? "gif" : "new";
+    const placeholder = site === "all" ? getSite("e621") : site;
+    const make = (minScore?: number): SearchResultItem => ({
+      mangaId: albumId(site, albumSort, tags, minScore),
+      imageUrl: cover,
+      title: albumTitle({ site: placeholder, sort: albumSort, tags, minScore, allSites: site === "all" }),
+      subtitle: minScore ? `Only posts scoring ${minScore} or more` : subtitle,
+      contentRating: ContentRating.ADULT,
+    });
+    const min = Number(filters.minScore) || 0;
+    return min > 0 ? [make(), make(min)] : [make()];
   }
 
   /** Fixed tags found so far, per site: "e621:miku" → "hatsune_miku". */
@@ -498,6 +537,10 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
           contentRating: post.rating,
         })),
     );
+    const first = items[0];
+    if (page === 1 && tags.length && first) {
+      items.unshift(...this.albumEntries("all", sort, tags, filters, first.imageUrl, "Every site's posts in one place"));
+    }
     return { items, metadata: results.some((r) => r.result.hasMore) ? { page: page + 1 } : undefined };
   }
 
@@ -607,23 +650,65 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
 
   // Albums ----------------------------------------------------------------------
 
+  /** Album filters, a score album's minimum, and the hidden tags together. */
+  private albumKeeper(album: Album): { keep: (posts: BooruPost[]) => BooruPost[]; filterKey: string } {
+    const filters = getAlbumFilters() ? { ...getDefaultFilters(), poolSort: "updated" } : undefined;
+    const filterKey = filters ? `${filters.minScore}|${filters.rating}` : "";
+    const min = album.minScore ?? 0;
+    return {
+      keep: (posts) => this.visible(posts).filter((post) => passesFilters(filters, post) && post.score >= min),
+      filterKey,
+    };
+  }
+
+  /** The sites an All-sites album reads: home sites that can take its tags. */
+  private albumSites(album: Album): Site[] {
+    const home = new Set(getHomeSites());
+    return SITES.filter(
+      (site) =>
+        home.has(site.id) && isUsable(site) && site.sorts.includes(album.sort) && album.tags.length <= site.tagLimit - 1,
+    );
+  }
+
+  /** Posts on the site for an album's search, when the site can say. */
+  private async countFor(site: Site, tags: string[]): Promise<number | undefined> {
+    if (!site.postCount || tags.some((t) => t.includes("*"))) return undefined;
+    try {
+      return await site.postCount(tags);
+    } catch {
+      return undefined;
+    }
+  }
+
   private async albumDetails(mangaId: string): Promise<SourceManga> {
     const album = parseAlbumId(mangaId);
     if (searchAsksForExcluded(album.tags)) throw new Error("This album isn't available.");
-    const first = this.visible((await album.site.search(album.tags, 1, album.sort)).posts)[0];
-    const progress = albumProgress(mangaId);
+    const coverSite = album.allSites ? (this.albumSites(album)[0] ?? album.site) : album.site;
+    const [first, count] = await Promise.all([
+      coverSite
+        .search(album.tags, 1, album.sort)
+        .then((r) => this.visible(r.posts).find((p) => p.score >= (album.minScore ?? 0)))
+        .catch(() => undefined),
+      album.allSites ? Promise.resolve(undefined) : this.countFor(album.site, album.tags),
+    ]);
+    const progress = album.allSites ? this.allSitesProgress(mangaId, album) : albumProgress(mangaId);
     const loaded = !progress
       ? ""
       : progress.done
         ? ` All ${progress.posts} posts are loaded.`
         : ` ${progress.posts} posts loaded so far; older posts keep loading each time the album refreshes.`;
+    const where = album.allSites
+      ? `every home site (${this.albumSites(album).map((s) => s.name).join(", ")}), with copies of the same picture kept once`
+      : album.site.name;
+    const score = album.minScore ? `, scoring ${album.minScore} or more` : "";
+    const total = count !== undefined ? ` ${album.site.name} has ${count.toLocaleString("en-US")} posts under this search.` : "";
     return {
       mangaId,
       mangaInfo: {
         primaryTitle: albumTitle(album),
         secondaryTitles: [],
         thumbnailUrl: first ? thumb(first) : "https://rule34.xxx/favicon.ico",
-        synopsis: `Posts from ${album.site.name} tagged ${album.tags.join(" ")}${album.sort === "gif" ? ", GIFs only" : ""}, one chapter per upload month. Add it to your library and library updates bring in new posts.${loaded}`,
+        synopsis: `Posts from ${where} tagged ${album.tags.join(" ")}${album.sort === "gif" ? ", GIFs only" : ""}${score}, one chapter per upload month. Add it to your library and library updates bring in new posts.${total}${loaded}`,
         contentRating: ContentRating.ADULT,
         status: "Ongoing",
         tagGroups: [
@@ -637,18 +722,42 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     };
   }
 
+  private allSitesProgress(mangaId: string, album: Album): { posts: number; done: boolean } | undefined {
+    const parts = this.albumSites(album).map((site) => albumProgress(allSitesPartId(mangaId, site)));
+    if (!parts.some(Boolean)) return undefined;
+    return {
+      posts: parts.reduce((n, p) => n + (p?.posts ?? 0), 0),
+      done: parts.every((p) => p?.done),
+    };
+  }
+
   private async albumChapters(sourceManga: SourceManga): Promise<Chapter[]> {
     const album = parseAlbumId(sourceManga.mangaId);
     if (searchAsksForExcluded(album.tags)) return [];
-    // "Albums use these" applies the default search filters to albums.
-    const filters = getAlbumFilters() ? { ...getDefaultFilters(), poolSort: "updated" } : undefined;
-    const filterKey = filters ? `${filters.minScore}|${filters.rating}` : "";
-    const months = await syncAlbum(
-      sourceManga.mangaId,
-      album,
-      (p) => this.visible(p).filter((post) => passesFilters(filters, post)),
-      filterKey,
-    );
+    registerAlbum(sourceManga.mangaId, albumTitle(album));
+    const { keep, filterKey } = this.albumKeeper(album);
+    let months: AlbumMonth[];
+    if (album.allSites) {
+      // Each site keeps its own saved part; the refresh's post allowance is
+      // shared between them, and the sites load at the same time.
+      const sites = this.albumSites(album);
+      const share = Math.max(100, Math.ceil(getAlbumPosts() / Math.max(1, sites.length)));
+      const parts = await Promise.all(
+        sites.map((site) =>
+          syncAlbum(allSitesPartId(sourceManga.mangaId, site), { ...album, site, allSites: false }, keep, filterKey, share).catch(
+            () => savedMonths(allSitesPartId(sourceManga.mangaId, site)),
+          ),
+        ),
+      );
+      const merged = new Map<string, AlbumMonth>();
+      for (const m of parts.flat()) {
+        const had = merged.get(m.month);
+        merged.set(m.month, had ? { ...had, count: had.count + m.count } : { ...m });
+      }
+      months = [...merged.values()].sort((a, b) => a.month.localeCompare(b.month));
+    } else {
+      months = await syncAlbum(sourceManga.mangaId, album, keep, filterKey);
+    }
     // Volume = year and chapter = month, so numbers stay the same as older
     // months fill in below them.
     const chapters: Chapter[] = months.map((m) => ({
@@ -674,37 +783,157 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     return chapters;
   }
 
-  /** Best of needs a score sort, room for its sort tag, and isn't for GIF albums. */
+  /** Best of needs a score sort, room for its sort tag, and isn't for GIF or All-sites albums. */
   private hasBestOf(album: Album): boolean {
-    return album.sort === "new" && album.site.sorts.includes("score") && album.tags.length < album.site.tagLimit;
+    return (
+      !album.allSites &&
+      album.sort === "new" &&
+      album.site.sorts.includes("score") &&
+      album.tags.length < album.site.tagLimit
+    );
   }
 
   /** The album's highest-scored posts, straight from the site. */
   private async bestOfPages(album: Album): Promise<string[]> {
-    const filters = getAlbumFilters() ? { ...getDefaultFilters(), poolSort: "updated" } : undefined;
+    const { keep } = this.albumKeeper(album);
     const result = await album.site.search(album.tags, 1, "score", undefined, Math.min(BEST_OF, album.site.maxBatch));
-    return this.visible(result.posts)
-      .filter((post) => passesFilters(filters, post))
+    return keep(result.posts)
       .sort((a, b) => b.score - a.score)
       .slice(0, BEST_OF)
       .map((post) => post.fileUrl);
   }
 
+  /**
+   * One month of an All-sites album: every site's posts, the same picture
+   * kept once (the first site in the menu order wins), in upload order.
+   */
+  private allSitesMonth(mangaId: string, album: Album, month: string): string[] | undefined {
+    const seen = new Set<string>();
+    const posts: { time: number; url: string }[] = [];
+    const monthStart = new Date(`${month}-01T00:00:00Z`).getTime() / 1000;
+    let found = false;
+    for (const site of this.albumSites(album)) {
+      const saved = loadAlbumPosts(allSitesPartId(mangaId, site), month);
+      if (!saved) continue;
+      found = true;
+      for (const post of saved) {
+        const md5 = savedMd5(post);
+        if (md5) {
+          if (seen.has(md5)) continue;
+          seen.add(md5);
+        }
+        posts.push({ time: post[2] ?? monthStart, url: post[1] });
+      }
+    }
+    if (!found) return undefined;
+    const newestFirst = getAlbumNewestFirst();
+    return posts.sort((a, b) => (newestFirst ? b.time - a.time : a.time - b.time)).map((p) => p.url);
+  }
+
   private async albumChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
     const mangaId = chapter.sourceManga.mangaId;
+    const album = parseAlbumId(mangaId);
     if (chapter.chapterId === "best") {
-      const pages = await this.bestOfPages(parseAlbumId(mangaId));
+      const pages = await this.bestOfPages(album);
       if (!pages.length) throw new Error("No posts in this album have a score yet.");
       return { id: chapter.chapterId, mangaId, pages };
     }
-    const newestFirst = getAlbumNewestFirst();
-    let pages = loadAlbumMonth(mangaId, chapter.chapterId, newestFirst);
+    const load = () =>
+      album.allSites
+        ? this.allSitesMonth(mangaId, album, chapter.chapterId.slice(0, 7))
+        : loadAlbumMonth(mangaId, chapter.chapterId, getAlbumNewestFirst());
+    let pages = load();
     if (!pages) {
       await this.albumChapters(chapter.sourceManga);
-      pages = loadAlbumMonth(mangaId, chapter.chapterId, newestFirst);
+      pages = load();
     }
     if (!pages?.length) throw new Error("This month isn't loaded in the album yet. Refresh the album.");
     return { id: chapter.chapterId, mangaId, pages };
+  }
+
+  /**
+   * Library updates: albums refresh together, one at a time per site (so each
+   * site's rate limit holds) with different sites at once. All-sites albums
+   * read several sites each, so they go after. Other titles update as usual.
+   */
+  async processTitlesForUpdates(updateManager: UpdateManager): Promise<void> {
+    const lanes = new Map<string, SourceManga[]>();
+    const allSites: SourceManga[] = [];
+    for (const manga of updateManager.getQueuedItems()) {
+      if (!isAlbumId(manga.mangaId)) continue;
+      try {
+        const album = parseAlbumId(manga.mangaId);
+        if (album.allSites) allSites.push(manga);
+        else lanes.set(album.site.id, [...(lanes.get(album.site.id) ?? []), manga]);
+      } catch {
+        // Not a valid album: leave it to the app.
+      }
+    }
+    const update = async (manga: SourceManga) => {
+      try {
+        await updateManager.setNewChapters(manga.mangaId, await this.albumChapters(manga));
+      } catch {
+        // Left unset, the app asks for this album's chapters itself.
+      }
+    };
+    await Promise.all(
+      [...lanes.values()].map(async (lane) => {
+        for (const manga of lane) await update(manga);
+      }),
+    );
+    for (const manga of allSites) await update(manga);
+  }
+
+  /** Home row: the newest posts saved in your albums, newest first. */
+  private albumsFeed(): DiscoverSectionItem[] {
+    type FeedPost = { site: Site; id: number; url: string; time: number; md5?: string; from: string };
+    const picked: FeedPost[] = [];
+    for (const { id: mangaId } of registeredAlbums().filter((a) => !a.id.includes("@")).slice(0, 40)) {
+      let album: Album;
+      try {
+        album = parseAlbumId(mangaId);
+      } catch {
+        continue;
+      }
+      const parts: [string, Site][] = album.allSites
+        ? this.albumSites(album).map((site) => [allSitesPartId(mangaId, site), site])
+        : [[mangaId, album.site]];
+      const fromAlbum: FeedPost[] = [];
+      for (const [partId, site] of parts) {
+        // The two newest months are plenty for a "new posts" row.
+        for (const m of savedMonths(partId).slice(-2)) {
+          const monthStart = new Date(m.year, m.monthNumber - 1, 1).getTime() / 1000;
+          for (const p of loadAlbumPosts(partId, m.month) ?? ([] as SavedPost[])) {
+            fromAlbum.push({ site, id: p[0], url: p[1], time: p[2] ?? monthStart + p[0] / 1e9, md5: savedMd5(p), from: album.tags.join(" ") });
+          }
+        }
+      }
+      // At most 15 per album, so one busy tag doesn't fill the row.
+      picked.push(...fromAlbum.sort((a, b) => b.time - a.time).slice(0, 15));
+    }
+    const hideSeen = getHideSeen();
+    const seenMd5 = new Set<string>();
+    return picked
+      .sort((a, b) => b.time - a.time)
+      .filter((p) => {
+        if (hideSeen && isSeen(`${p.site.id}:${p.id}`)) return false;
+        if (p.md5) {
+          if (seenMd5.has(p.md5)) return false;
+          seenMd5.add(p.md5);
+        }
+        return true;
+      })
+      .map((p) => ({ ...p, preview: previewFromFile(p.site.id, p.url) }))
+      .filter((p) => p.preview || !/\.gif$/i.test(p.url))
+      .slice(0, 60)
+      .map((p) => ({
+        type: "simpleCarouselItem" as const,
+        mangaId: `${p.site.id}:${p.id}`,
+        imageUrl: p.preview ?? p.url,
+        title: `${p.site.name} #${p.id}`,
+        subtitle: pretty(p.from),
+        contentRating: ContentRating.ADULT,
+      }));
   }
 
   // Posts -----------------------------------------------------------------------

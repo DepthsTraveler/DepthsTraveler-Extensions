@@ -10,7 +10,7 @@ import {
   type ListSectionElement,
 } from "@paperback/types";
 import { RATING_OPTIONS, SCORE_OPTIONS } from "./filterOptions";
-import { clearSavedData } from "./savedData";
+import { clearOneAlbum, clearSavedData, registeredAlbums } from "./savedData";
 import type { SiteId } from "./models";
 
 const HOME_SITES_KEY = "r34_home_sites";
@@ -24,6 +24,12 @@ const SHARP_KEY = "r34_sharp_thumbnails";
 const HIDE_VARIANTS_KEY = "r34_hide_variants";
 const ALBUM_FILTERS_KEY = "r34_album_filters";
 const HIDE_SEEN_KEY = "r34_hide_seen";
+const ALBUMS_FEED_KEY = "r34_albums_feed";
+
+/** The home row of new posts from your albums. On by default. */
+export function getAlbumsFeed(): boolean {
+  return (Application.getState(ALBUMS_FEED_KEY) as boolean | undefined) ?? true;
+}
 const ALBUM_ORDER_KEY = "r34_album_order";
 
 /** Rows and searches skip posts you've opened. On by default. */
@@ -165,6 +171,8 @@ export function getAlbumPosts(): number {
 
 export class R34SettingsForm extends Form {
   private resetDone = false;
+  private rebuildPick: string | undefined;
+  private rebuilt: string | undefined;
 
   override getSections(): ListSectionElement[] {
     return [
@@ -315,7 +323,7 @@ export class R34SettingsForm extends Form {
           id: "albums",
           header: "Albums",
           footer:
-            "Searching tags shows an Album entry first. It holds every post under the search, one chapter per month, plus a Best of chapter with its 100 highest-scored posts (not on rule34.paheal.net). Each refresh adds new posts, then loads older posts up to this amount, so big tags fill in over several refreshes. Higher amounts make each refresh slower. Page order sets the order of posts inside each month.",
+            "New posts row on home shows the newest posts from albums you've opened, as of their last refresh. Searching tags shows an Album entry first. It holds every post under the search, one chapter per month, plus a Best of chapter with its 100 highest-scored posts (not on rule34.paheal.net). Each refresh adds new posts, then loads older posts up to this amount, so big tags fill in over several refreshes. Higher amounts make each refresh slower. Page order sets the order of posts inside each month.",
         },
         [
           StepperRow("album-posts", {
@@ -327,6 +335,11 @@ export class R34SettingsForm extends Form {
             stepValue: ALBUM_POSTS_STEP,
             loopOver: false,
             onValueChange: Application.Selector(this as R34SettingsForm, "onAlbumPostsChange"),
+          }),
+          ToggleRow("albums-feed", {
+            title: "New posts row on home",
+            value: getAlbumsFeed(),
+            onValueChange: Application.Selector(this as R34SettingsForm, "onAlbumsFeedChange"),
           }),
           SelectRow("album-order", {
             title: "Page order",
@@ -359,6 +372,7 @@ export class R34SettingsForm extends Form {
           }),
         ],
       ),
+      ...this.rebuildSection(),
     ];
   }
 
@@ -410,6 +424,56 @@ export class R34SettingsForm extends Form {
 
   async onAlbumFiltersChange(value: boolean): Promise<void> {
     Application.setState(value, ALBUM_FILTERS_KEY);
+  }
+
+  private rebuildSection(): ListSectionElement[] {
+    const albums = registeredAlbums().filter((a) => !a.id.includes("@")).slice(0, 60);
+    if (!albums.length) return [];
+    const pick = albums.some((a) => a.id === this.rebuildPick) ? this.rebuildPick! : albums[0]!.id;
+    return [
+      Section(
+        {
+          id: "rebuild",
+          header: "Rebuild an Album",
+          footer: this.rebuilt
+            ? `${this.rebuilt} was cleared. It loads again from the newest posts on its next refresh.`
+            : "Deletes one album's saved posts so it loads again from the start on its next refresh. Other albums stay as they are.",
+        },
+        [
+          SelectRow("rebuild-pick", {
+            title: "Album",
+            value: [pick],
+            options: albums.map((a) => ({ id: a.id, title: a.title })),
+            minItemCount: 1,
+            maxItemCount: 1,
+            onValueChange: Application.Selector(this as R34SettingsForm, "onRebuildPick"),
+          }),
+          ButtonRow("rebuild", {
+            title: "Rebuild this album",
+            onSelect: Application.Selector(this as R34SettingsForm, "onRebuild"),
+          }),
+        ],
+      ),
+    ];
+  }
+
+  async onRebuildPick(value: string[]): Promise<void> {
+    this.rebuildPick = value[0];
+    this.rebuilt = undefined;
+    this.reloadForm();
+  }
+
+  async onRebuild(): Promise<void> {
+    const albums = registeredAlbums().filter((a) => !a.id.includes("@"));
+    const target = albums.find((a) => a.id === this.rebuildPick) ?? albums[0];
+    if (!target) return;
+    clearOneAlbum(target.id);
+    this.rebuilt = target.title;
+    this.reloadForm();
+  }
+
+  async onAlbumsFeedChange(value: boolean): Promise<void> {
+    Application.setState(value, ALBUMS_FEED_KEY);
   }
 
   async onReset(): Promise<void> {
