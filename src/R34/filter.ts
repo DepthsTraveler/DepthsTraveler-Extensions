@@ -1,6 +1,15 @@
 import type { BooruPost } from "./models";
 
+/**
+ * Content that sexualizes minors is never shown. These tags are sent as
+ * exclusions on sites that accept them, checked on every post before it is
+ * displayed, and searches for them return nothing. There is no setting for this.
+ */
 const EXCLUDED_TAGS = new Set([
+  "loli",
+  "lolicon",
+  "shota",
+  "shotacon",
   "toddlercon",
   "toddler",
   "child",
@@ -8,6 +17,7 @@ const EXCLUDED_TAGS = new Set([
   "kid",
   "young",
   "younger",
+  "cub",
   "underage",
   "minor",
   "preteen",
@@ -21,13 +31,17 @@ const EXCLUDED_TAGS = new Set([
 
 /** Tags most likely to match, sent as exclusions where a site's tag limit allows. */
 export const SERVER_EXCLUSIONS = [
+  "loli",
+  "shota",
+  "lolicon",
+  "shotacon",
   "toddlercon",
   "young",
   "child",
+  "cub",
   "underage",
   "aged_down",
 ];
-
 
 function normalize(tag: string): string {
   return tag.trim().toLowerCase().replace(/^-/, "").replace(/\s+/g, "_");
