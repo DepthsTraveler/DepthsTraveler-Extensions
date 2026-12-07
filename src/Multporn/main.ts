@@ -233,7 +233,10 @@ const CHECK_BATCH = 8;
 
 /** Paperback IDs allow only letters, digits and ._-@()[]%?#+=/&: */
 function toMangaId(path: string): string {
-  return path.replace(/[^A-Za-z0-9._\-@()[\]%?#+=/&:]/g, (c) => encodeURIComponent(c));
+  // encodeURIComponent leaves ! ' * ~ as they are, and Paperback refuses them.
+  return path.replace(/[^A-Za-z0-9._\-@()[\]%?#+=/&:]/g, (c) =>
+    encodeURIComponent(c).replace(/[!'*~]/g, (x) => `%${x.charCodeAt(0).toString(16).toUpperCase()}`),
+  );
 }
 
 function toPath(mangaId: string): string {
@@ -680,7 +683,7 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
       mangaInfo: {
         primaryTitle: info.title,
         secondaryTitles: [],
-        thumbnailUrl: info.cover,
+        thumbnailUrl: info.cover || `${BASE}/favicon.png`,
         synopsis: about || "Comic on multporn.net.",
         author: info.authors.join(", ") || undefined,
         contentRating: ContentRating.ADULT,

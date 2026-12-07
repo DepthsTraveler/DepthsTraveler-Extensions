@@ -111,9 +111,13 @@ export function parseComic(html: string): ComicInfo {
     .filter(Boolean);
   const status = ongoing ? "Ongoing" : "Completed";
   const config = html.match(/"configUrl":"([^"]+)"/)?.[1]?.replace(/\\\//g, "/");
+  // Some uploads have no og:image; then use the first page. The page list sits
+  // inside <noscript>, which cheerio reads as text, so it's matched directly.
   const cover =
-    $('meta[property="og:image"]').attr("content") ??
-    $(".jb-image img, .field[class*='field-name-field-'] img").first().attr("src");
+    $('meta[property="og:image"]').attr("content") ||
+    html.match(/<p class="jb-image"><img src="([^"]+)"/)?.[1] ||
+    $(".field[class*='field-name-field-'] img").first().attr("src") ||
+    "";
   return {
     title,
     cover: absolute(cover),
