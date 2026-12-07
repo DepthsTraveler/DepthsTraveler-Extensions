@@ -11,6 +11,11 @@ const IMAGE_FILE = /\.(jpe?g|png|gif|webp|avif)(\?|$)/i;
 
 export type SortOrder = "new" | "score" | "gif";
 
+/** How far back Popular looks: "all" is all-time. */
+export type PopularWindow = "day" | "week" | "month" | "year" | "all";
+
+const WINDOW_DAYS: Record<Exclude<PopularWindow, "all">, number> = { day: 1, week: 7, month: 30, year: 365 };
+
 export interface Site {
   id: SiteId;
   name: string;
@@ -23,7 +28,14 @@ export interface Site {
    * One batch of posts. With beforeId, newest first from just below that post
    * ID and page is ignored: page numbers stop working deep into big tags.
    */
-  search(tags: string[], page: number, sort: SortOrder, beforeId?: number, limit?: number): Promise<PostPage>;
+  search(
+    tags: string[],
+    page: number,
+    sort: SortOrder,
+    beforeId?: number,
+    limit?: number,
+    window?: PopularWindow,
+  ): Promise<PostPage>;
   /** Most posts one request returns; albums fetch this many at a time. */
   maxBatch: number;
   /** Seconds to wait between album requests, for sites that ask for a rate limit. */
@@ -31,13 +43,13 @@ export interface Site {
   getPost(id: string): Promise<BooruPost | undefined>;
 }
 
-async function get(url: string): Promise<{ status: number; body: string }> {
+export async function get(url: string): Promise<{ status: number; body: string }> {
   const request: Request = { url, method: "GET", headers: { "user-agent": USER_AGENT } };
   const [response, data] = await Application.scheduleRequest(request);
   return { status: response.status, body: Application.arrayBufferToUTF8String(data) };
 }
 
-function parseJson<T>(body: string, site: string): T | undefined {
+export function parseJson<T>(body: string, site: string): T | undefined {
   const text = body.trim();
   if (!text) return undefined;
   if (!text.startsWith("{") && !text.startsWith("[")) {
@@ -137,7 +149,7 @@ function ratingFromLetter(rating: string | null | undefined): ContentRating {
 // ---------------------------------------------------------------------------
 // rule34.xxx and Gelbooru: the Gelbooru "dapi" format, API key required.
 
-interface DapiPost {
+export interface DapiPost {
   id: number | string;
   file_url?: string;
   preview_url?: string;
@@ -202,9 +214,15 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
     tagLimit: 40,
     sorts: ["new", "score", "gif"],
     needsKey: !!options.keySite,
-    async search(tags, page, sort, beforeId, limit = PAGE_SIZE) {
+    async search(tags, page, sort, beforeId, limit = PAGE_SIZE, window) {
       const extra = sort === "score" ? ["sort:score:desc", "-video"] : sort === "gif" ? gifTags : [];
       if (beforeId) extra.push(`id:<${beforeId}`);
+      // No date search on these sites, but post IDs grow with time: limit
+      // Popular to posts newer than the first post of the window.
+      if (sort === "score" && window && window !== "all") {
+        const since = await firstIdSince(Date.now() - WINDOW_DAYS[window] * 86_400_000);
+        if (since) extra.push(`id:>${since}`);
+      }
       checkTagLimit(site, tags, extra);
       const query = withExclusions(tags, extra, site.tagLimit);
       const pid = beforeId ? 0 : page - 1;
@@ -223,6 +241,39 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
       return posts[0] ? dapiPost(id, posts[0]) : undefined;
     },
   };
+
+  /**
+   * The ID of a post uploaded around `time`, found by guessing from how fast
+   * IDs grow and checking a few posts' upload dates. Saved for the day.
+   */
+  async function firstIdSince(time: number): Promise<number | undefined> {
+    const day = new Date(time).toISOString().slice(0, 10);
+    const key = `r34_since_${id}_${day}`;
+    const saved = Number(Application.getState(key));
+    if (saved > 0) return saved;
+    const probe = async (below?: number): Promise<[number, number] | undefined> => {
+      const tags = below ? `&tags=${encodeURIComponent(`id:<${below}`)}` : "";
+      const post = (await dapiRequest(`limit=1&pid=0${tags}`))[0];
+      const t = parseDate(post?.created_at);
+      return post && t ? [Number(post.id), t] : undefined;
+    };
+    let a = await probe();
+    if (!a) return undefined;
+    if (a[1] <= time) return a[0];
+    let b = await probe(Math.max(1, Math.floor(a[0] * 0.98)));
+    for (let i = 0; i < 8 && b; i++) {
+      if (Math.abs(b[1] - time) < 6 * 3_600_000) break;
+      const rate = (a[0] - b[0]) / Math.max(1, a[1] - b[1]);
+      const guess = Math.max(1, Math.round(b[0] + rate * (time - b[1])));
+      const c = await probe(guess);
+      if (!c) break;
+      a = b;
+      b = c;
+    }
+    if (!b) return undefined;
+    Application.setState(b[0], key);
+    return b[0];
+  }
 
   async function dapiRequest(params: string): Promise<DapiPost[]> {
     let auth = "";
@@ -255,7 +306,7 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
  * files.original / files.preview.jpg, the score under stats, and tags as one
  * flat list. Both the old and new shapes are read.
  */
-interface E621Post {
+export interface E621Post {
   id: number;
   file?: { url: string | null };
   preview?: { url: string | null };
@@ -272,7 +323,7 @@ interface E621Post {
   created_at?: string;
 }
 
-function e621Post(post: E621Post): BooruPost | undefined {
+export function e621Post(post: E621Post): BooruPost | undefined {
   const fileUrl = post.files?.original?.url ?? post.file?.url;
   if (!isImage(fileUrl)) return undefined;
   const grouped = Array.isArray(post.tags) ? {} : (post.tags ?? {});
@@ -303,13 +354,14 @@ const e621: Site = {
   tagLimit: 40,
   sorts: ["new", "score", "gif"],
   needsKey: false,
-  async search(tags, page, sort, beforeId, limit = PAGE_SIZE) {
+  async search(tags, page, sort, beforeId, limit = PAGE_SIZE, window) {
     // Top-scored posts are mostly videos, which Paperback can't show, so
-    // videos are left out on e621's side. With no search tags (the home
-    // page), Popular means this week's top posts.
+    // videos are left out on e621's side. Popular covers the given window;
+    // with no window and no tags it's this week.
+    const span = window ?? (tags.length === 0 ? "week" : "all");
     const extra =
       sort === "score"
-        ? ["order:score", ...(tags.length === 0 ? ["date:week"] : [])]
+        ? ["order:score", ...(span !== "all" ? [`date:${span}`] : [])]
         : sort === "gif"
           ? ["type:gif"]
           : [];
@@ -340,7 +392,7 @@ const e621: Site = {
 // Danbooru: 2 tags per search without an account, so exclusions are checked
 // on each post instead of sent with the search.
 
-interface DanbooruPost {
+export interface DanbooruPost {
   id: number;
   file_url?: string;
   large_file_url?: string;
@@ -354,7 +406,7 @@ interface DanbooruPost {
   created_at?: string;
 }
 
-function danbooruPost(post: DanbooruPost): BooruPost | undefined {
+export function danbooruPost(post: DanbooruPost): BooruPost | undefined {
   if (!isImage(post.file_url)) return undefined;
   return {
     site: "danbooru",
@@ -381,10 +433,19 @@ const danbooru: Site = {
   tagLimit: 2,
   sorts: ["new", "score", "gif"],
   needsKey: false,
-  async search(tags, page, sort, beforeId, limit = PAGE_SIZE) {
+  async search(tags, page, sort, beforeId, limit = PAGE_SIZE, window) {
     // order:rank is Danbooru's "popular right now"; order:score across the
-    // whole site times out on their database.
-    const extra = sort === "score" ? ["order:rank"] : sort === "gif" ? ["filetype:gif"] : [];
+    // whole site times out, but within an age window it's fast. The window
+    // takes both free search tags, so it only applies with no other tags.
+    const age = { day: "1d", week: "1w", month: "1mo", year: "1y" } as Record<string, string>;
+    const windowed = sort === "score" && window && window !== "all" && tags.length === 0;
+    const extra = windowed
+      ? ["order:score", `age:<${age[window ?? "week"]}`]
+      : sort === "score"
+        ? ["order:rank"]
+        : sort === "gif"
+          ? ["filetype:gif"]
+          : [];
     checkTagLimit(danbooru, tags, extra);
     const query = [...tags, ...extra];
     const { body } = await get(

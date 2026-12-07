@@ -16,7 +16,23 @@ export const BUILTIN_SORTS = [
   { id: "score", title: "Popular" },
   { id: "new", title: "Latest" },
   { id: "gif", title: "GIFs" },
+  { id: "pools", title: "Pools (e621, Danbooru)" },
 ];
+
+const POPULAR_WINDOW_KEY = "r34_popular_window";
+export const POPULAR_WINDOWS = [
+  { id: "day", title: "Past day" },
+  { id: "week", title: "Past week" },
+  { id: "month", title: "Past month" },
+  { id: "year", title: "Past year" },
+  { id: "all", title: "All time" },
+];
+
+/** How far back Popular home rows look. */
+export function getPopularWindow(): "day" | "week" | "month" | "year" | "all" {
+  const stored = Application.getState(POPULAR_WINDOW_KEY) as string | undefined;
+  return (POPULAR_WINDOWS.some((w) => w.id === stored) ? stored : "week") as "day" | "week" | "month" | "year" | "all";
+}
 
 /** Which of each site's rows (Popular, Latest, GIFs) show on the home page. */
 export function getHomeSorts(): string[] {
@@ -111,7 +127,7 @@ export class R34SettingsForm extends Form {
         {
           id: "home",
           header: "Home Page",
-          footer: "rule34.xxx and Gelbooru only show once their API key is added below. Your rows: separate rows with commas, and start each with a site and a colon, e.g. e621: dragon -feral (score), danbooru: frieren. Sorts in brackets are new, score and gif; without a site the first one on the home page is used.",
+          footer: "rule34.xxx and Gelbooru only show once their API key is added below. Your rows: separate rows with commas, and start each with a site and a colon, e.g. e621: dragon -feral (score), danbooru: frieren. Sorts in brackets are new, score and gif; without a site the first one on the home page is used. Popular covers sets how far back Popular rows and (score) rows look; Danbooru only applies it to rows without tags, and rule34.paheal.net has no Popular.",
         },
         [
           SelectRow("home-sites", {
@@ -129,6 +145,14 @@ export class R34SettingsForm extends Form {
             maxItemCount: BUILTIN_SORTS.length,
             options: BUILTIN_SORTS,
             onValueChange: Application.Selector(this as R34SettingsForm, "onHomeSortsChange"),
+          }),
+          SelectRow("popular-window", {
+            title: "Popular covers",
+            value: [getPopularWindow()],
+            minItemCount: 1,
+            maxItemCount: 1,
+            options: POPULAR_WINDOWS,
+            onValueChange: Application.Selector(this as R34SettingsForm, "onPopularWindowChange"),
           }),
           InputRow("home-rows", {
             title: "Your rows",
@@ -272,6 +296,10 @@ export class R34SettingsForm extends Form {
 
   async onHomeSortsChange(value: string[]): Promise<void> {
     Application.setState(value, HOME_SORTS_KEY);
+  }
+
+  async onPopularWindowChange(value: string[]): Promise<void> {
+    Application.setState(value[0] ?? "week", POPULAR_WINDOW_KEY);
   }
 
   async onHomeRowsChange(value: string): Promise<void> {

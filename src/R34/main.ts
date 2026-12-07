@@ -29,6 +29,19 @@ import {
 import { isAllowed, parseTagList, searchAsksForExcluded } from "./filter";
 import type { BooruPost, R34Metadata } from "./models";
 import type pbconfig from "./pbconfig";
+import {
+  getPool,
+  isPoolId,
+  MAX_POOL_POSTS,
+  parsePoolId,
+  type Pool,
+  poolMangaId,
+  poolPosts,
+  POOL_SITES,
+  type PoolSite,
+  postsById,
+  searchPools,
+} from "./pools";
 import { defaultSearch, passesFilters, R34SearchForm, type R34SearchMeta } from "./searchForm";
 import {
   getCredentials,
@@ -38,6 +51,7 @@ import {
   getHomeRows,
   getHomeSites,
   getHomeSorts,
+  getPopularWindow,
   getSharpThumbnails,
   R34SettingsForm,
 } from "./settings";
@@ -45,18 +59,26 @@ import { R34Interceptor } from "./interceptor";
 import { getSite, SITES, type Site, type SortOrder } from "./sites";
 
 const SORT_LABELS: Record<SortOrder, string> = { new: "Newest", score: "Popular", gif: "GIFs" };
-/** Home rows per site, in this order. */
-const HOME_ORDER: SortOrder[] = ["score", "new", "gif"];
-const HOME_TITLES: Record<SortOrder, string> = { score: "Popular", new: "Latest", gif: "GIFs" };
+/** Home rows per site, in this order; "pools" only on e621 and Danbooru. */
+type RowSort = SortOrder | "pools";
+const HOME_ORDER: RowSort[] = ["score", "new", "gif", "pools"];
+const HOME_TITLES: Record<RowSort, string> = { score: "Popular", new: "Latest", gif: "GIFs", pools: "Pools" };
+const ALL_SORTS: SortOrder[] = ["new", "score", "gif"];
+/** Pool chapters hold this many pages each. */
+const POOL_CHAPTER = 100;
 
-/** Paperback IDs allow letters, digits and ._-@()[]%?#+=/&: only. */
-function sortId(site: Site, sort: SortOrder): string {
-  return `${site.id}-${sort}`;
+function hasPools(site: Site): boolean {
+  return (POOL_SITES as string[]).includes(site.id);
 }
 
-function parseSortId(id: string): [string, SortOrder] {
+/** Paperback IDs allow letters, digits and ._-@()[]%?#+=/&: only. */
+function sortId(site: Site | "all", sort: RowSort): string {
+  return `${site === "all" ? "all" : site.id}-${sort}`;
+}
+
+function parseSortId(id: string): [string, RowSort] {
   const [siteId, sort] = id.split("-");
-  return [siteId ?? "", (sort ?? "new") as SortOrder];
+  return [siteId ?? "", (sort ?? "new") as RowSort];
 }
 
 function isUsable(site: Site): boolean {
@@ -146,6 +168,8 @@ function decodeId(mangaId: string): { site: Site; postId: string } {
 
 export class R34Extension implements ExtensionImpl<typeof pbconfig> {
   private interceptor = new R34Interceptor("r34-images");
+  /** Pools opened this session, with their posts in order. */
+  private pools = new Map<string, { pool: Pool; posts: BooruPost[] }>();
 
   async initialise(): Promise<void> {
     this.interceptor.registerInterceptor();
@@ -188,7 +212,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
       };
     });
     const builtin = sites.flatMap((site) =>
-      HOME_ORDER.filter((sort) => sorts.has(sort) && site.sorts.includes(sort)).map((sort) => ({
+      HOME_ORDER.filter((sort) => sorts.has(sort) && (sort === "pools" ? hasPools(site) : site.sorts.includes(sort))).map((sort) => ({
         id: sortId(site, sort),
         title: `${site.name}: ${HOME_TITLES[sort]}`,
         type: DiscoverSectionType.simpleCarousel,
@@ -213,10 +237,25 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     } else {
       const [siteId, sortOrder] = parseSortId(section.id);
       site = getSite(siteId);
+      if (sortOrder === "pools") {
+        const page = metadata?.page ?? 1;
+        const { items, hasMore } = await this.poolList(site.id as PoolSite, "", page);
+        return {
+          items: items.map((i) => ({
+            type: "simpleCarouselItem" as const,
+            mangaId: i.mangaId,
+            imageUrl: i.imageUrl,
+            title: i.title,
+            subtitle: i.subtitle,
+            contentRating: i.contentRating,
+          })),
+          metadata: hasMore ? { page: page + 1 } : undefined,
+        };
+      }
       sort = sortOrder;
     }
     const page = metadata?.page ?? 1;
-    const result = await site.search(tags, page, sort);
+    const result = await site.search(tags, page, sort, undefined, undefined, sort === "score" ? getPopularWindow() : undefined);
     return {
       items: this.visible(result.posts).map((post) => ({
         type: "simpleCarouselItem",
@@ -233,9 +272,12 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
   // Search ----------------------------------------------------------------------
 
   async getSortingOptions(): Promise<SortingOption[]> {
-    return SITES.filter(isUsable).flatMap((site) =>
-      site.sorts.map((sort) => ({ id: sortId(site, sort), label: `${site.name}: ${SORT_LABELS[sort]}` })),
-    );
+    const perSite = SITES.filter(isUsable).flatMap((site) => [
+      ...site.sorts.map((sort) => ({ id: sortId(site, sort), label: `${site.name}: ${SORT_LABELS[sort]}` })),
+      ...(hasPools(site) ? [{ id: sortId(site, "pools"), label: `${site.name}: Pools` }] : []),
+    ]);
+    const all = ALL_SORTS.map((sort) => ({ id: sortId("all", sort), label: `All sites: ${SORT_LABELS[sort]}` }));
+    return [...all, ...perSite];
   }
 
   async getAdvancedSearchForm(query: SearchQuery<{ search?: R34SearchMeta }>): Promise<AdvancedSearchForm> {
@@ -248,10 +290,17 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     sortingOption: SortingOption | undefined,
   ): Promise<PagedResults<SearchResultItem>> {
     const fallback = SITES.find(isUsable) ?? getSite("e621");
-    const [siteId, sort] = parseSortId(sortingOption?.id || sortId(fallback, "new"));
-    const site = getSite(siteId);
+    const [siteId, rowSort] = parseSortId(sortingOption?.id || sortId(fallback, "new"));
     const tags = (query.title ?? "").trim().split(/\s+/).filter(Boolean);
     if (searchAsksForExcluded(tags)) return { items: [] };
+    if (rowSort === "pools") {
+      const page = metadata?.page ?? 1;
+      const { items, hasMore } = await this.poolList(siteId as PoolSite, tags.join(" "), page);
+      return { items, metadata: hasMore ? { page: page + 1 } : undefined };
+    }
+    const sort = rowSort;
+    if (siteId === "all") return this.allSitesSearch(tags, sort, metadata?.page ?? 1, query.metadata?.search ?? defaultSearch());
+    const site = getSite(siteId);
 
     const filters = query.metadata?.search ?? defaultSearch();
     const page = metadata?.page ?? 1;
@@ -286,6 +335,145 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
       });
     }
     return { items, metadata: next !== undefined ? { page: next } : undefined };
+  }
+
+  /**
+   * The same search on every site turned on for the home page, one page from
+   * each per load, grouped by site (each site scores posts differently).
+   * Sites that can't take the search (too many tags, missing key) are skipped.
+   */
+  private async allSitesSearch(
+    tags: string[],
+    sort: SortOrder,
+    page: number,
+    filters: R34SearchMeta,
+  ): Promise<PagedResults<SearchResultItem>> {
+    const home = new Set(getHomeSites());
+    const sites = SITES.filter((site) => home.has(site.id) && isUsable(site) && site.sorts.includes(sort));
+    const results = await Promise.all(
+      sites.map(async (site) => {
+        try {
+          return { site, result: await site.search(tags, page, sort) };
+        } catch {
+          return { site, result: { posts: [] as BooruPost[], hasMore: false } };
+        }
+      }),
+    );
+    const items: SearchResultItem[] = results.flatMap(({ site, result }) =>
+      this.visible(result.posts)
+        .filter((post) => passesFilters(filters, post))
+        .map((post) => ({
+          mangaId: encodeId(post),
+          imageUrl: thumb(post),
+          title: postTitle(post, site.name),
+          subtitle: `${site.name} · ★ ${post.score}`,
+          contentRating: post.rating,
+        })),
+    );
+    return { items, metadata: results.some((r) => r.result.hasMore) ? { page: page + 1 } : undefined };
+  }
+
+  // Pools -----------------------------------------------------------------------
+
+  /**
+   * Pools as list items. A pool's name and its cover post are checked here;
+   * every page is checked when the pool is opened.
+   */
+  private async poolList(
+    site: PoolSite,
+    text: string,
+    page: number,
+  ): Promise<{ items: SearchResultItem[]; hasMore: boolean }> {
+    if (searchAsksForExcluded(text.split(/[\s_]+/))) return { items: [], hasMore: false };
+    const { pools, hasMore } = await searchPools(site, text, page);
+    const named = pools.filter((pool) => !searchAsksForExcluded(pool.name.toLowerCase().split(/[^a-z0-9]+/)));
+    const covers = await postsById(site, named.map((p) => p.postIds[0]).filter((id): id is number => !!id));
+    const byId = new Map(covers.map((post) => [post.id, post]));
+    const hidden = this.hiddenTags();
+    const items: SearchResultItem[] = [];
+    for (const pool of named) {
+      const cover = byId.get(String(pool.postIds[0]));
+      if (!cover || !isAllowed(cover, hidden)) continue;
+      items.push({
+        mangaId: poolMangaId(pool),
+        imageUrl: thumb(cover),
+        title: pool.name,
+        subtitle: `${pool.postCount} pages`,
+        contentRating: ContentRating.ADULT,
+      });
+    }
+    return { items, hasMore };
+  }
+
+  /** A pool and its posts in order; refused if any page fails the filter or hidden tags. */
+  private async loadPool(mangaId: string, fresh = false): Promise<{ pool: Pool; posts: BooruPost[] }> {
+    const cached = this.pools.get(mangaId);
+    if (cached && !fresh) return cached;
+    const { site, id } = parsePoolId(mangaId);
+    const pool = await getPool(site, id);
+    if (!pool || searchAsksForExcluded(pool.name.toLowerCase().split(/[^a-z0-9]+/))) throw new Error("This pool isn't available.");
+    const posts = await poolPosts(pool);
+    const hidden = this.hiddenTags();
+    if (!posts.length || posts.some((post) => !isAllowed(post, hidden))) throw new Error("This pool isn't available.");
+    const entry = { pool, posts };
+    this.pools.set(mangaId, entry);
+    return entry;
+  }
+
+  private async poolDetails(mangaId: string): Promise<SourceManga> {
+    const { pool, posts } = await this.loadPool(mangaId, true);
+    const count = (list: string[]) => {
+      const c = new Map<string, number>();
+      for (const t of list) c.set(t, (c.get(t) ?? 0) + 1);
+      return [...c].sort((a, b) => b[1] - a[1]).map(([t]) => t);
+    };
+    const groups: [string, string, string[]][] = [
+      ["artists", "Artists", count(posts.flatMap((p) => p.artists)).slice(0, 10)],
+      ["characters", "Characters", count(posts.flatMap((p) => p.characters)).slice(0, 20)],
+      ["copyrights", "Series", count(posts.flatMap((p) => p.copyrights)).slice(0, 10)],
+    ];
+    const truncated = pool.postIds.length > MAX_POOL_POSTS ? ` Only the first ${MAX_POOL_POSTS} pages load.` : "";
+    return {
+      mangaId,
+      mangaInfo: {
+        primaryTitle: pool.name,
+        secondaryTitles: [`${pool.site === "e621" ? "e621" : "Danbooru"} pool #${pool.id}`],
+        thumbnailUrl: posts[0] ? thumb(posts[0]) : "https://e621.net/favicon.ico",
+        synopsis: `${pool.description ? `${pool.description}\n\n` : ""}${posts.length} pages.${truncated}`,
+        author: count(posts.flatMap((p) => p.artists)).slice(0, 3).map(pretty).join(", ") || undefined,
+        contentRating: ContentRating.ADULT,
+        status: "Ongoing",
+        tagGroups: groups
+          .filter(([, , tags]) => tags.length)
+          .map(([id, title, tags]) => ({ id, title, tags: tags.map((t) => ({ id: tagId(t), title: pretty(t) })) })),
+      },
+    };
+  }
+
+  /** Chapters of up to 100 pages; the last chapter's ID includes its page count, so new pages show as a new chapter. */
+  private async poolChapters(sourceManga: SourceManga): Promise<Chapter[]> {
+    const { posts } = await this.loadPool(sourceManga.mangaId, true);
+    const chapters: Chapter[] = [];
+    for (let start = 0, n = 1; start < posts.length; start += POOL_CHAPTER, n++) {
+      const size = Math.min(POOL_CHAPTER, posts.length - start);
+      chapters.push({
+        chapterId: `${n}@${size}`,
+        sourceManga,
+        title: posts.length > POOL_CHAPTER ? `Pages ${start + 1} to ${start + size}` : `${size} pages`,
+        chapNum: n,
+        langCode: "en",
+        sortingIndex: n,
+      });
+    }
+    return chapters;
+  }
+
+  private async poolChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
+    const { posts } = await this.loadPool(chapter.sourceManga.mangaId);
+    const n = Number(chapter.chapterId.split("@")[0]) || 1;
+    const pages = posts.slice((n - 1) * POOL_CHAPTER, n * POOL_CHAPTER).map((p) => p.fileUrl);
+    if (!pages.length) throw new Error("This part of the pool has no pages.");
+    return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages };
   }
 
   // Albums ----------------------------------------------------------------------
@@ -352,6 +540,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
   // Posts -----------------------------------------------------------------------
 
   async getMangaDetails(mangaId: string): Promise<SourceManga> {
+    if (isPoolId(mangaId)) return this.poolDetails(mangaId);
     if (isAlbumId(mangaId)) return this.albumDetails(mangaId);
     const { site, post } = await this.loadPost(mangaId);
     const named = new Set([...post.artists, ...post.characters, ...post.copyrights]);
@@ -386,6 +575,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
   }
 
   async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
+    if (isPoolId(sourceManga.mangaId)) return this.poolChapters(sourceManga);
     if (isAlbumId(sourceManga.mangaId)) return this.albumChapters(sourceManga);
     const { postId } = decodeId(sourceManga.mangaId);
     return [
@@ -400,6 +590,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
   }
 
   async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
+    if (isPoolId(chapter.sourceManga.mangaId)) return this.poolChapterDetails(chapter);
     if (isAlbumId(chapter.sourceManga.mangaId)) return this.albumChapterDetails(chapter);
     const { post } = await this.loadPost(chapter.sourceManga.mangaId);
     return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages: [post.fileUrl] };
