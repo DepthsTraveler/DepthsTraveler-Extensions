@@ -224,7 +224,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     return months.map((m) => ({
       chapterId: m.month,
       sourceManga,
-      title: `${formatMonth(m)} (${m.pages.length} post${m.pages.length === 1 ? "" : "s"})`,
+      title: `${formatMonth(m)} (${m.count} post${m.count === 1 ? "" : "s"})`,
       volume: m.year,
       chapNum: m.monthNumber,
       langCode: "en",

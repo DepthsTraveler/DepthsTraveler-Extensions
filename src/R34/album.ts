@@ -16,18 +16,13 @@ export interface Album {
   tags: string[];
 }
 
-export interface AlbumMonth {
-  /** "2026-10" in the device's time zone. */
-  month: string;
-  year: number;
-  monthNumber: number;
-  /** Full-size files, oldest first. */
-  pages: string[];
-}
-
-/** What an album has loaded so far; kept between refreshes. */
-interface AlbumState {
-  v: 2;
+/**
+ * What an album has loaded so far, kept between refreshes. Paperback refuses
+ * any saved value over 128 KB, so this index holds only counts, and each
+ * month's posts are saved separately, split into chunks under that size.
+ */
+interface AlbumIndex {
+  v: 3;
   /** Highest post ID loaded. */
   newest: number;
   /** Lowest post ID loaded: older posts are fetched from below it. */
@@ -36,8 +31,21 @@ interface AlbumState {
   done: boolean;
   /** New posts that didn't all fit in one refresh: keep paging from below `from` until `until`. */
   gap?: { from: number; until: number };
-  /** Posts by month: [post ID, file URL]. */
-  months: Record<string, [number, string][]>;
+  /** Per month: posts loaded and how many saved chunks hold them. */
+  months: Record<string, { count: number; chunks: number }>;
+}
+
+/** A post in a saved month: [post ID, file URL]. */
+type SavedPost = [number, string];
+
+/** Version 2 kept everything in one value, which broke on big tags. */
+interface AlbumStateV2 {
+  v: 2;
+  newest: number;
+  oldest: number;
+  done: boolean;
+  gap?: { from: number; until: number };
+  months: Record<string, SavedPost[]>;
 }
 
 export interface AlbumProgress {
@@ -80,38 +88,111 @@ function monthKey(time: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
-function stateKey(mangaId: string): string {
-  return `r34_album2_${mangaId}`;
+/** Largest saved chunk, well under Paperback's 128 KB limit. */
+const CHUNK_BYTES = 90_000;
+
+function indexKey(mangaId: string): string {
+  return `r34_album3_${mangaId}`;
 }
 
-function loadState(mangaId: string): AlbumState | undefined {
-  const stored = Application.getState(stateKey(mangaId)) as AlbumState | undefined;
-  return stored?.v === 2 ? stored : undefined;
+function chunkKey(mangaId: string, month: string, chunk: number): string {
+  return `r34_album3_${mangaId}_${month}_${chunk}`;
 }
 
-function saveState(mangaId: string, state: AlbumState): void {
-  Application.setState(state, stateKey(mangaId));
-}
-
-/** Adds posts to the state, skipping any already there. */
-function addPosts(state: AlbumState, posts: BooruPost[], known: Set<number>): void {
-  let lastTime: number | undefined;
+/** Splits a month's posts into chunks that each stay under CHUNK_BYTES as JSON. */
+function splitChunks(posts: SavedPost[]): SavedPost[][] {
+  const chunks: SavedPost[][] = [];
+  let current: SavedPost[] = [];
+  let bytes = 2;
   for (const post of posts) {
-    const id = Number(post.id);
-    if (!Number.isFinite(id) || known.has(id)) continue;
-    known.add(id);
-    // Posts without a date (rare) go with the post before them.
-    const time = post.createdAt ?? lastTime ?? Date.now();
-    lastTime = time;
-    const key = monthKey(time);
-    (state.months[key] ??= []).push([id, post.fileUrl]);
+    const size = JSON.stringify(post).length + 1;
+    if (current.length && bytes + size > CHUNK_BYTES) {
+      chunks.push(current);
+      current = [];
+      bytes = 2;
+    }
+    current.push(post);
+    bytes += size;
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
+}
+
+/** Loads and saves one album's index and only the months a refresh touches. */
+class AlbumStore {
+  index: AlbumIndex | undefined;
+  private loaded = new Map<string, SavedPost[]>();
+  private dirty = new Set<string>();
+
+  constructor(private mangaId: string) {
+    const stored = Application.getState(indexKey(mangaId)) as AlbumIndex | null | undefined;
+    if (stored?.v === 3) {
+      this.index = stored;
+      return;
+    }
+    // Carry over an album saved by 1.3.0.
+    const old = Application.getState(`r34_album2_${mangaId}`) as AlbumStateV2 | null | undefined;
+    if (old?.v === 2) {
+      this.index = { v: 3, newest: old.newest, oldest: old.oldest, done: old.done, gap: old.gap, months: {} };
+      for (const [month, posts] of Object.entries(old.months)) {
+        this.index.months[month] = { count: 0, chunks: 0 };
+        this.loaded.set(month, posts);
+        this.dirty.add(month);
+      }
+      this.save();
+      Application.setState(null, `r34_album2_${mangaId}`);
+    }
+  }
+
+  month(month: string): SavedPost[] {
+    let posts = this.loaded.get(month);
+    if (!posts) {
+      posts = [];
+      const chunks = this.index?.months[month]?.chunks ?? 0;
+      for (let i = 0; i < chunks; i++) {
+        const part = Application.getState(chunkKey(this.mangaId, month, i)) as SavedPost[] | null | undefined;
+        if (part) posts.push(...part);
+      }
+      this.loaded.set(month, posts);
+    }
+    return posts;
+  }
+
+  add(month: string, post: SavedPost): void {
+    this.month(month).push(post);
+    this.dirty.add(month);
+  }
+
+  save(): void {
+    if (!this.index) return;
+    for (const month of this.dirty) {
+      const posts = this.loaded.get(month) ?? [];
+      const chunks = splitChunks(posts);
+      const before = this.index.months[month]?.chunks ?? 0;
+      chunks.forEach((chunk, i) => Application.setState(chunk, chunkKey(this.mangaId, month, i)));
+      for (let i = chunks.length; i < before; i++) Application.setState(null, chunkKey(this.mangaId, month, i));
+      this.index.months[month] = { count: posts.length, chunks: chunks.length };
+    }
+    this.dirty.clear();
+    Application.setState(this.index, indexKey(this.mangaId));
   }
 }
 
-function knownIds(state: AlbumState): Set<number> {
-  const ids = new Set<number>();
-  for (const list of Object.values(state.months)) for (const [id] of list) ids.add(id);
-  return ids;
+/**
+ * Adds posts whose IDs pass `keep`. Each fetch covers a range of post IDs that
+ * nothing loaded overlaps, so this check is all the de-duplicating needed and
+ * no month has to be read just to add to it.
+ */
+function addPosts(store: AlbumStore, posts: BooruPost[], keep: (id: number) => boolean): void {
+  let lastTime: number | undefined;
+  for (const post of posts) {
+    const id = Number(post.id);
+    if (!Number.isFinite(id) || !keep(id)) continue;
+    // Posts without a date (rare) go with the post before them.
+    const time = post.createdAt ?? lastTime ?? Date.now();
+    lastTime = time;
+    store.add(monthKey(time), [id, post.fileUrl]);
+  }
 }
 
 /**
@@ -132,79 +213,86 @@ export async function syncAlbum(
     return album.site.search(album.tags, 1, album.sort, beforeId);
   };
 
-  let state = loadState(mangaId);
-  const known = state ? knownIds(state) : new Set<number>();
-  if (!state) {
+  const store = new AlbumStore(mangaId);
+  let index = store.index;
+  if (!index) {
     const first = await fetch();
     const ids = first.posts.map((p) => Number(p.id)).filter(Number.isFinite);
-    state = {
-      v: 2,
+    index = {
+      v: 3,
       newest: ids.length ? Math.max(...ids) : (first.lastId ?? 0),
       oldest: first.lastId ?? 0,
       done: !first.hasMore || !first.lastId,
       months: {},
     };
-    addPosts(state, visible(first.posts), known);
-  } else if (!state.gap) {
+    store.index = index;
+    addPosts(store, visible(first.posts), () => true);
+  } else if (!index.gap) {
     // New posts since the last refresh, newest first, down to what's loaded.
     const top = await fetch();
-    addPosts(state, visible(top.posts), known);
+    const previousNewest = index.newest;
+    addPosts(store, visible(top.posts), (id) => id > previousNewest);
     const topIds = top.posts.map((p) => Number(p.id)).filter(Number.isFinite);
-    const previousNewest = state.newest;
-    if (topIds.length) state.newest = Math.max(state.newest, ...topIds);
+    if (topIds.length) index.newest = Math.max(index.newest, ...topIds);
     if (top.hasMore && top.lastId && top.lastId > previousNewest) {
-      state.gap = { from: top.lastId, until: previousNewest };
+      index.gap = { from: top.lastId, until: previousNewest };
     }
   }
 
-  while (state.gap && budget > 0) {
-    const page = await fetch(state.gap.from);
-    addPosts(state, visible(page.posts), known);
-    if (!page.hasMore || !page.lastId || page.lastId <= state.gap.until) state.gap = undefined;
-    else state.gap.from = page.lastId;
+  while (index.gap && budget > 0) {
+    const gap = index.gap;
+    const page = await fetch(gap.from);
+    addPosts(store, visible(page.posts), (id) => id < gap.from && id > gap.until);
+    if (!page.hasMore || !page.lastId || page.lastId <= gap.until) index.gap = undefined;
+    else gap.from = page.lastId;
   }
 
   // Older posts, from below the oldest one loaded.
-  while (!state.done && budget > 0 && state.oldest > 0) {
-    const page = await fetch(state.oldest);
-    addPosts(state, visible(page.posts), known);
-    if (page.lastId && page.lastId < state.oldest) state.oldest = page.lastId;
-    if (!page.hasMore || !page.lastId) state.done = true;
+  while (!index.done && budget > 0 && index.oldest > 0) {
+    const below = index.oldest;
+    const page = await fetch(below);
+    addPosts(store, visible(page.posts), (id) => id < below);
+    if (page.lastId && page.lastId < index.oldest) index.oldest = page.lastId;
+    if (!page.hasMore || !page.lastId) index.done = true;
   }
 
-  saveState(mangaId, state);
-  return monthsOf(state);
+  store.save();
+  return monthsOf(index);
 }
 
-function monthsOf(state: AlbumState): AlbumMonth[] {
-  return Object.entries(state.months)
-    .filter(([, list]) => list.length > 0)
-    .map(([month, list]) => {
+export interface AlbumMonth {
+  /** "2026-10" in the device's time zone. */
+  month: string;
+  year: number;
+  monthNumber: number;
+  count: number;
+}
+
+function monthsOf(index: AlbumIndex): AlbumMonth[] {
+  return Object.entries(index.months)
+    .filter(([, m]) => m.count > 0)
+    .map(([month, m]) => {
       const [year, monthNumber] = month.split("-").map(Number);
-      return {
-        month,
-        year: year ?? 0,
-        monthNumber: monthNumber ?? 0,
-        pages: [...list].sort((a, b) => a[0] - b[0]).map(([, url]) => url),
-      };
+      return { month, year: year ?? 0, monthNumber: monthNumber ?? 0, count: m.count };
     })
     .sort((a, b) => a.month.localeCompare(b.month));
 }
 
-/** Files for one month, or undefined if that month isn't loaded. */
+/** Files for one month, oldest first, or undefined if that month isn't loaded. */
 export function loadAlbumMonth(mangaId: string, chapterId: string): string[] | undefined {
-  const state = loadState(mangaId);
-  if (!state) return undefined;
-  // Chapters from before this version were days ("2026-10-18"): use their month.
-  const list = state.months[chapterId.slice(0, 7)];
-  return list?.length ? [...list].sort((a, b) => a[0] - b[0]).map(([, url]) => url) : undefined;
+  const store = new AlbumStore(mangaId);
+  // Chapters from before 1.3.0 were days ("2026-10-18"): use their month.
+  const month = chapterId.slice(0, 7);
+  if (!store.index?.months[month]) return undefined;
+  const posts = store.month(month);
+  return posts.length ? [...posts].sort((a, b) => a[0] - b[0]).map(([, url]) => url) : undefined;
 }
 
 export function albumProgress(mangaId: string): AlbumProgress | undefined {
-  const state = loadState(mangaId);
-  if (!state) return undefined;
-  const posts = Object.values(state.months).reduce((n, list) => n + list.length, 0);
-  return { posts, done: state.done && !state.gap };
+  const index = new AlbumStore(mangaId).index;
+  if (!index) return undefined;
+  const posts = Object.values(index.months).reduce((n, m) => n + m.count, 0);
+  return { posts, done: index.done && !index.gap };
 }
 
 const MONTH_NAMES = [
