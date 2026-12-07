@@ -25,6 +25,8 @@ export interface PostPage {
   posts: BooruPost[];
   /** False when the site returned fewer posts than asked for. */
   hasMore: boolean;
+  /** Lowest post ID the site sent, counting posts that were dropped. */
+  lastId?: number;
 }
 
 export type R34Metadata = {

@@ -17,14 +17,13 @@ import {
 import {
   type Album,
   albumId,
+  albumProgress,
   albumTitle,
-  fetchAlbumPosts,
-  formatDay,
-  groupByDay,
+  formatMonth,
   isAlbumId,
-  loadAlbumDay,
+  loadAlbumMonth,
   parseAlbumId,
-  saveAlbumDays,
+  syncAlbum,
 } from "./album";
 import { isAllowed, parseTagList, searchAsksForExcluded } from "./filter";
 import type { BooruPost, R34Metadata } from "./models";
@@ -190,13 +189,19 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     const album = parseAlbumId(mangaId);
     if (searchAsksForExcluded(album.tags)) throw new Error("This album isn't available.");
     const first = this.visible((await album.site.search(album.tags, 1, album.sort)).posts)[0];
+    const progress = albumProgress(mangaId);
+    const loaded = !progress
+      ? ""
+      : progress.done
+        ? ` All ${progress.posts} posts are loaded.`
+        : ` ${progress.posts} posts loaded so far; older posts keep loading each time the album refreshes.`;
     return {
       mangaId,
       mangaInfo: {
         primaryTitle: albumTitle(album),
         secondaryTitles: [],
         thumbnailUrl: first?.previewUrl ?? "",
-        synopsis: `Posts from ${album.site.name} tagged ${album.tags.join(" ")}${album.sort === "gif" ? ", GIFs only" : ""}. One chapter per upload day. Add it to your library and library updates bring in new posts.`,
+        synopsis: `Posts from ${album.site.name} tagged ${album.tags.join(" ")}${album.sort === "gif" ? ", GIFs only" : ""}, one chapter per upload month. Add it to your library and library updates bring in new posts.${loaded}`,
         contentRating: ContentRating.ADULT,
         status: "Ongoing",
         tagGroups: [
@@ -213,27 +218,29 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
   private async albumChapters(sourceManga: SourceManga): Promise<Chapter[]> {
     const album = parseAlbumId(sourceManga.mangaId);
     if (searchAsksForExcluded(album.tags)) return [];
-    const days = groupByDay(await fetchAlbumPosts(album, (p) => this.visible(p)));
-    saveAlbumDays(sourceManga.mangaId, days);
-    return days.map((d, i) => ({
-      chapterId: d.day,
+    const months = await syncAlbum(sourceManga.mangaId, album, (p) => this.visible(p));
+    // Volume = year and chapter = month, so numbers stay the same as older
+    // months fill in below them.
+    return months.map((m) => ({
+      chapterId: m.month,
       sourceManga,
-      title: `${formatDay(d.day)} (${d.pages.length} post${d.pages.length === 1 ? "" : "s"})`,
-      chapNum: i + 1,
+      title: `${formatMonth(m)} (${m.pages.length} post${m.pages.length === 1 ? "" : "s"})`,
+      volume: m.year,
+      chapNum: m.monthNumber,
       langCode: "en",
-      publishDate: new Date(d.time),
-      sortingIndex: i,
+      publishDate: new Date(m.year, m.monthNumber - 1, 1),
+      sortingIndex: m.year * 12 + m.monthNumber,
     }));
   }
 
   private async albumChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
     const mangaId = chapter.sourceManga.mangaId;
-    let pages = loadAlbumDay(mangaId, chapter.chapterId);
+    let pages = loadAlbumMonth(mangaId, chapter.chapterId);
     if (!pages) {
       await this.albumChapters(chapter.sourceManga);
-      pages = loadAlbumDay(mangaId, chapter.chapterId);
+      pages = loadAlbumMonth(mangaId, chapter.chapterId);
     }
-    if (!pages?.length) throw new Error("This day's posts are no longer in the album. Refresh the album.");
+    if (!pages?.length) throw new Error("This month isn't loaded in the album yet. Refresh the album.");
     return { id: chapter.chapterId, mangaId, pages };
   }
 

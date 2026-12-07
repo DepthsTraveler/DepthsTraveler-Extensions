@@ -3,10 +3,11 @@ import type { SiteId } from "./models";
 
 const HOME_SITES_KEY = "r34_home_sites";
 const HIDDEN_TAGS_KEY = "r34_hidden_tags";
-const ALBUM_PAGES_KEY = "r34_album_pages";
+const ALBUM_BATCHES_KEY = "r34_album_batches";
 
-/** Posts are fetched 30 at a time; an album holds this many batches. */
-export const DEFAULT_ALBUM_PAGES = 10;
+/** Posts are fetched 30 at a time; one album refresh loads up to this many batches. */
+export const DEFAULT_ALBUM_BATCHES = 20;
+const MAX_ALBUM_BATCHES = 50;
 
 const SITE_NAMES: Record<SiteId, string> = {
   rule34xxx: "rule34.xxx",
@@ -46,9 +47,9 @@ export function getHiddenTagsText(): string {
   return (Application.getState(HIDDEN_TAGS_KEY) as string | undefined) ?? "";
 }
 
-export function getAlbumPages(): number {
-  const stored = Number(Application.getState(ALBUM_PAGES_KEY));
-  return stored >= 1 && stored <= 30 ? stored : DEFAULT_ALBUM_PAGES;
+export function getAlbumBatches(): number {
+  const stored = Number(Application.getState(ALBUM_BATCHES_KEY));
+  return stored >= 1 && stored <= MAX_ALBUM_BATCHES ? stored : DEFAULT_ALBUM_BATCHES;
 }
 
 export class R34SettingsForm extends Form {
@@ -98,18 +99,18 @@ export class R34SettingsForm extends Form {
           id: "albums",
           header: "Albums",
           footer:
-            "Searching tags shows an Album entry first. Add it to your library and library updates add new posts, one chapter per day. Bigger albums take longer to update.",
+            "Searching tags shows an Album entry first. It holds every post under the search, one chapter per month. Each refresh adds new posts, then loads older posts up to this amount, so big tags fill in over several refreshes. Higher amounts make each refresh slower.",
         },
         [
-          StepperRow("album-pages", {
-            title: "Newest posts kept",
-            subtitle: `${getAlbumPages() * 30} posts`,
-            value: getAlbumPages(),
+          StepperRow("album-batches", {
+            title: "Posts loaded per refresh",
+            subtitle: `Up to ${getAlbumBatches() * 30} posts`,
+            value: getAlbumBatches(),
             minValue: 1,
-            maxValue: 30,
+            maxValue: MAX_ALBUM_BATCHES,
             stepValue: 1,
             loopOver: false,
-            onValueChange: Application.Selector(this as R34SettingsForm, "onAlbumPagesChange"),
+            onValueChange: Application.Selector(this as R34SettingsForm, "onAlbumBatchesChange"),
           }),
         ],
       ),
@@ -149,8 +150,8 @@ export class R34SettingsForm extends Form {
     Application.setState(value, HOME_SITES_KEY);
   }
 
-  async onAlbumPagesChange(value: number): Promise<void> {
-    Application.setState(value, ALBUM_PAGES_KEY);
+  async onAlbumBatchesChange(value: number): Promise<void> {
+    Application.setState(value, ALBUM_BATCHES_KEY);
     this.reloadForm();
   }
 
