@@ -446,37 +446,51 @@ function dapiSite(id: SiteId, name: string, base: string, gifTags: string[], opt
   };
 
   /**
-   * The ID of a post uploaded around `time`, found by guessing from how fast
-   * IDs grow and checking a few posts' upload dates. Saved for the day.
+   * The ID of a post uploaded around `time`. Post IDs grow with time, so this
+   * keeps one post known to be older than `time` and one known to be newer,
+   * and narrows the gap between them. It only ever returns the older one, so
+   * Popular can reach a little further back but never comes up empty. Saved
+   * for the day.
    */
   async function firstIdSince(time: number): Promise<number | undefined> {
     const day = new Date(time).toISOString().slice(0, 10);
-    const key = `r34_since_${id}_${day}`;
+    const key = `r34_since2_${id}_${day}`;
     const saved = Number(Application.getState(key));
     if (saved > 0) return saved;
-    const probe = async (below?: number): Promise<[number, number] | undefined> => {
+    type Point = { id: number; t: number };
+    // The newest post below `below` (or the newest post of all).
+    const probe = async (below?: number): Promise<Point | undefined> => {
       const tags = below ? `&tags=${encodeURIComponent(`id:<${below}`)}` : "";
       const post = (await dapiRequest(`limit=1&pid=0${tags}`))[0];
       const t = parseDate(post?.created_at);
-      return post && t ? [Number(post.id), t] : undefined;
+      return post && t ? { id: Number(post.id), t } : undefined;
     };
-    let a = await probe();
-    if (!a) return undefined;
-    if (a[1] <= time) return a[0];
-    let b = await probe(Math.max(1, Math.floor(a[0] * 0.98)));
-    for (let i = 0; i < 8 && b; i++) {
-      if (Math.abs(b[1] - time) < 6 * 3_600_000) break;
-      const rate = (a[0] - b[0]) / Math.max(1, a[1] - b[1]);
-      const guess = Math.max(1, Math.round(b[0] + rate * (time - b[1])));
-      const c = await probe(guess);
-      if (!c) break;
-      a = b;
-      b = c;
+    let newer = await probe();
+    if (!newer) return undefined;
+    if (newer.t <= time) return newer.id;
+    // Step back, doubling each time, until a post is old enough.
+    let older: Point | undefined;
+    let step = Math.max(1000, Math.floor(newer.id * 0.005));
+    for (let i = 0; i < 14 && !older; i++) {
+      const p = await probe(Math.max(1, newer.id - step));
+      if (!p) break;
+      if (p.t <= time) older = p;
+      else newer = p;
+      step *= 2;
     }
-    if (!b) return undefined;
-    Application.setState(b[0], key);
+    if (!older) return undefined;
+    // Narrow the gap to within six hours, guessing from the upload rate.
+    for (let i = 0; i < 12 && newer.t - older.t > 6 * 3_600_000 && newer.id - older.id > 1; i++) {
+      const share = (time - older.t) / (newer.t - older.t);
+      const guess = Math.min(newer.id - 1, Math.max(older.id + 1, Math.round(older.id + (newer.id - older.id) * share)));
+      const p = await probe(guess + 1);
+      if (!p || p.id === older.id || p.id === newer.id) break;
+      if (p.t <= time) older = p;
+      else newer = p;
+    }
+    Application.setState(older.id, key);
     registerKey(key);
-    return b[0];
+    return older.id;
   }
 
   async function orGroup(tag: string): Promise<string> {

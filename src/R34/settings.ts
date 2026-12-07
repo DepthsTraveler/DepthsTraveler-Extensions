@@ -225,6 +225,15 @@ export function getCredentials(site: SiteId): Credentials | undefined {
 }
 
 function setCredential(site: SiteId, field: "user" | "key", value: string): void {
+  // Both sites show the key as "&api_key=...&user_id=..." to copy: pasted
+  // into either box, it fills in both.
+  const pastedKey = value.match(/api_key=([0-9a-z]+)/i)?.[1];
+  const pastedUser = value.match(/user_id=(\d+)/i)?.[1];
+  if (pastedKey || pastedUser) {
+    if (pastedKey) Application.setSecureState(pastedKey, credentialKey(site, "key"));
+    if (pastedUser) Application.setSecureState(pastedUser, credentialKey(site, "user"));
+    return;
+  }
   Application.setSecureState(value.trim() || null, credentialKey(site, field));
 }
 
@@ -374,11 +383,11 @@ export class R34SettingsForm extends Form {
       ),
       this.keySection(
         "rule34xxx",
-        "rule34.xxx: log in, open My Account, then Options, and generate an API key under API Access Credentials. Copy the user ID and key it shows.",
+        "rule34.xxx: log in, open My Account, then Options, and generate an API key under API Access Credentials. You can paste the whole &api_key=...&user_id=... line it shows into either box; both fill in.",
       ),
       this.keySection(
         "gelbooru",
-        "Gelbooru: log in, open My Account, then Options, and copy the user ID and API key under API Access Credentials.",
+        "Gelbooru: log in, open My Account, then Options, and copy the line under API Access Credentials. You can paste the whole &api_key=...&user_id=... line into either box; both fill in.",
       ),
       Section(
         {
@@ -797,17 +806,25 @@ export class R34SettingsForm extends Form {
 
   async onRule34UserChange(value: string): Promise<void> {
     setCredential("rule34xxx", "user", value);
+    // A pasted line filled both boxes: show them.
+    if (/api_key=|user_id=/i.test(value)) this.reloadForm();
   }
 
   async onRule34KeyChange(value: string): Promise<void> {
     setCredential("rule34xxx", "key", value);
+    // A pasted line filled both boxes: show them.
+    if (/api_key=|user_id=/i.test(value)) this.reloadForm();
   }
 
   async onGelbooruUserChange(value: string): Promise<void> {
     setCredential("gelbooru", "user", value);
+    // A pasted line filled both boxes: show them.
+    if (/api_key=|user_id=/i.test(value)) this.reloadForm();
   }
 
   async onGelbooruKeyChange(value: string): Promise<void> {
     setCredential("gelbooru", "key", value);
+    // A pasted line filled both boxes: show them.
+    if (/api_key=|user_id=/i.test(value)) this.reloadForm();
   }
 }
