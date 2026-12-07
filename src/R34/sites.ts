@@ -536,7 +536,7 @@ const paheal: Site = {
  * dates, scores and sample images, but not tag types, so titles fall back to
  * the post number. It hosts almost no GIFs, so it has no GIFs sort.
  */
-interface YanderePost {
+export interface YanderePost {
   id: number;
   tags: string;
   created_at?: number;
@@ -548,7 +548,7 @@ interface YanderePost {
   jpeg_url?: string;
 }
 
-function yanderePost(post: YanderePost): BooruPost | undefined {
+export function yanderePost(post: YanderePost): BooruPost | undefined {
   const fileUrl = post.file_url;
   if (!isImage(fileUrl)) return undefined;
   return {

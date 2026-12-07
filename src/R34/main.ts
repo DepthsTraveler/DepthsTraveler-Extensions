@@ -36,10 +36,11 @@ import {
   parsePoolId,
   type Pool,
   poolMangaId,
+  poolPreview,
   poolPosts,
+  POOL_SITE_NAME,
   POOL_SITES,
   type PoolSite,
-  postsById,
   searchPools,
 } from "./pools";
 import { defaultSearch, passesFilters, R34SearchForm, type R34SearchMeta } from "./searchForm";
@@ -387,13 +388,13 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
     if (searchAsksForExcluded(text.split(/[\s_]+/))) return { items: [], hasMore: false };
     const { pools, hasMore } = await searchPools(site, text, page);
     const named = pools.filter((pool) => !searchAsksForExcluded(pool.name.toLowerCase().split(/[^a-z0-9]+/)));
-    const covers = await postsById(site, named.map((p) => p.postIds[0]).filter((id): id is number => !!id));
-    const byId = new Map(covers.map((post) => [post.id, post]));
+    const preview = await poolPreview(site, named);
     const hidden = this.hiddenTags();
     const items: SearchResultItem[] = [];
     for (const pool of named) {
-      const cover = byId.get(String(pool.postIds[0]));
-      if (!cover || !isAllowed(cover, hidden)) continue;
+      const posts = preview.get(pool.id);
+      const cover = posts?.[0];
+      if (!cover || posts.some((post) => !isAllowed(post, hidden))) continue;
       items.push({
         mangaId: poolMangaId(pool),
         imageUrl: thumb(cover),
@@ -437,7 +438,7 @@ export class R34Extension implements ExtensionImpl<typeof pbconfig> {
       mangaId,
       mangaInfo: {
         primaryTitle: pool.name,
-        secondaryTitles: [`${pool.site === "e621" ? "e621" : "Danbooru"} pool #${pool.id}`],
+        secondaryTitles: [`${POOL_SITE_NAME[pool.site]} pool #${pool.id}`],
         thumbnailUrl: posts[0] ? thumb(posts[0]) : "https://e621.net/favicon.ico",
         synopsis: `${pool.description ? `${pool.description}\n\n` : ""}${posts.length} pages.${truncated}`,
         author: count(posts.flatMap((p) => p.artists)).slice(0, 3).map(pretty).join(", ") || undefined,

@@ -16,7 +16,7 @@ export const BUILTIN_SORTS = [
   { id: "score", title: "Popular" },
   { id: "new", title: "Latest" },
   { id: "gif", title: "GIFs" },
-  { id: "pools", title: "Pools (e621, Danbooru)" },
+  { id: "pools", title: "Pools (e621, Danbooru, yande.re)" },
 ];
 
 const POPULAR_WINDOW_KEY = "r34_popular_window";

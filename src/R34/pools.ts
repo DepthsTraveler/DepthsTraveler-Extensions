@@ -1,14 +1,23 @@
 import type { BooruPost } from "./models";
-import { danbooruPost, type DanbooruPost, e621Post, type E621Post, get, parseJson } from "./sites";
+import {
+  danbooruPost,
+  type DanbooruPost,
+  e621Post,
+  type E621Post,
+  get,
+  parseJson,
+  yanderePost,
+  type YanderePost,
+} from "./sites";
 
 /**
  * Pools are e621's and Danbooru's multi-page comics: an ordered list of
  * posts. Only "series" pools are used (the other kind, collections, are loose
  * groupings rather than stories).
  */
-export type PoolSite = "e621" | "danbooru";
+export type PoolSite = "e621" | "danbooru" | "yandere";
 
-export const POOL_SITES: PoolSite[] = ["e621", "danbooru"];
+export const POOL_SITES: PoolSite[] = ["e621", "danbooru", "yandere"];
 
 export interface Pool {
   site: PoolSite;
@@ -24,17 +33,24 @@ interface PoolJson {
   id: number;
   name: string;
   description?: string;
-  post_ids: number[];
+  /** e621 and Danbooru; yande.re's list leaves it out and its pool page has posts instead. */
+  post_ids?: number[];
+  posts?: YanderePost[];
   post_count: number;
   updated_at: string;
   category?: string;
 }
 
-const BASE: Record<PoolSite, string> = { e621: "https://e621.net", danbooru: "https://danbooru.donmai.us" };
-const SITE_NAME: Record<PoolSite, string> = { e621: "e621", danbooru: "Danbooru" };
+const BASE: Record<PoolSite, string> = {
+  e621: "https://e621.net",
+  danbooru: "https://danbooru.donmai.us",
+  yandere: "https://yande.re",
+};
+export const POOL_SITE_NAME: Record<PoolSite, string> = { e621: "e621", danbooru: "Danbooru", yandere: "yande.re" };
+const SITE_NAME = POOL_SITE_NAME;
 export const POOLS_PER_PAGE = 20;
 /** Posts read per request when loading a pool's pages. */
-const BATCH: Record<PoolSite, number> = { e621: 320, danbooru: 200 };
+const BATCH: Record<PoolSite, number> = { e621: 320, danbooru: 200, yandere: 1000 };
 /** Pools longer than this only load their first this-many pages. */
 export const MAX_POOL_POSTS = 2000;
 
@@ -44,7 +60,7 @@ function toPool(site: PoolSite, json: PoolJson): Pool {
     id: json.id,
     name: json.name.replace(/_/g, " ").trim(),
     description: (json.description ?? "").replace(/\[\/?[a-z]+[^\]]*\]/gi, "").trim(),
-    postIds: json.post_ids ?? [],
+    postIds: json.post_ids ?? json.posts?.map((p) => p.id) ?? [],
     postCount: json.post_count ?? json.post_ids?.length ?? 0,
     updatedAt: json.updated_at,
   };
@@ -60,12 +76,21 @@ export function isPoolId(mangaId: string): boolean {
 
 export function parsePoolId(mangaId: string): { site: PoolSite; id: number } {
   const [, site, id] = mangaId.split(":");
-  if ((site !== "e621" && site !== "danbooru") || !Number(id)) throw new Error("This pool link isn't valid.");
-  return { site, id: Number(id) };
+  if (!(POOL_SITES as string[]).includes(site ?? "") || !Number(id)) throw new Error("This pool link isn't valid.");
+  return { site: site as PoolSite, id: Number(id) };
 }
 
 /** Series pools whose name contains the text, most recently updated first; all of them with no text. */
 export async function searchPools(site: PoolSite, text: string, page: number): Promise<{ pools: Pool[]; hasMore: boolean }> {
+  if (site === "yandere") {
+    // yande.re: newest-updated first, 20 a page; its pools are mostly scanned
+    // art books and magazines.
+    const query = text.trim() ? `&query=${encodeURIComponent(text.trim().replace(/\s+/g, "_"))}` : "";
+    const { body } = await get(`${BASE.yandere}/pool.json?page=${page}${query}`);
+    const json = parseJson<PoolJson[]>(body, "yande.re") ?? [];
+    const list = Array.isArray(json) ? json : [];
+    return { pools: list.filter((p) => p.post_count > 0).map((p) => toPool(site, p)), hasMore: list.length >= POOLS_PER_PAGE };
+  }
   const params = new URLSearchParamsLite();
   params.set("search[category]", "series");
   params.set("search[order]", "updated_at");
@@ -79,7 +104,18 @@ export async function searchPools(site: PoolSite, text: string, page: number): P
   return { pools, hasMore: (json ?? []).length >= POOLS_PER_PAGE };
 }
 
+/** yande.re's pool page includes every post, in order; kept from getPool for poolPosts. */
+const yanderePoolPosts = new Map<number, YanderePost[]>();
+
 export async function getPool(site: PoolSite, id: number): Promise<Pool | undefined> {
+  if (site === "yandere") {
+    const { status, body } = await get(`${BASE.yandere}/pool/show.json?id=${id}`);
+    if (status === 404) return undefined;
+    const json = parseJson<PoolJson>(body, "yande.re");
+    if (!json?.id) return undefined;
+    yanderePoolPosts.set(json.id, json.posts ?? []);
+    return toPool(site, json);
+  }
   const { status, body } = await get(`${BASE[site]}/pools/${id}.json`);
   if (status === 404) return undefined;
   const json = parseJson<PoolJson>(body, SITE_NAME[site]);
@@ -96,6 +132,40 @@ function parsePosts(site: PoolSite, body: string): { posts: BooruPost[]; ids: nu
   const json = parseJson<DanbooruPost[]>(body, "Danbooru");
   const list = Array.isArray(json) ? json : [];
   return { posts: list.map(danbooruPost).filter((p): p is BooruPost => !!p), ids: list.map((p) => Number(p.id)) };
+}
+
+/**
+ * Posts to check before a pool is listed, first page first (that's its cover).
+ * e621 and Danbooru: just the first page of each, fetched by ID in one
+ * request; every page is checked when the pool opens. yande.re's list has no
+ * post IDs, and its pool page costs one request with every post, so each
+ * pool is read whole (five at a time) and every page is checked up front.
+ */
+export async function poolPreview(site: PoolSite, pools: Pool[]): Promise<Map<number, BooruPost[]>> {
+  const preview = new Map<number, BooruPost[]>();
+  if (site !== "yandere") {
+    const posts = await postsById(site, pools.map((p) => p.postIds[0]).filter((id): id is number => !!id));
+    const byId = new Map(posts.map((post) => [post.id, post]));
+    for (const pool of pools) {
+      const cover = byId.get(String(pool.postIds[0]));
+      if (cover) preview.set(pool.id, [cover]);
+    }
+    return preview;
+  }
+  for (let i = 0; i < pools.length; i += 5) {
+    await Promise.all(
+      pools.slice(i, i + 5).map(async (pool) => {
+        try {
+          const full = await getPool("yandere", pool.id);
+          const posts = full ? await poolPosts(full) : [];
+          if (posts.length) preview.set(pool.id, posts);
+        } catch {
+          // Couldn't read it: the pool is left out of the list.
+        }
+      }),
+    );
+  }
+  return preview;
 }
 
 /** The posts with these IDs (any order), in one request per 100. */
@@ -115,6 +185,17 @@ export async function postsById(site: PoolSite, ids: number[]): Promise<BooruPos
  * post that failed to load can be noticed.
  */
 export async function poolPosts(pool: Pool): Promise<BooruPost[]> {
+  if (pool.site === "yandere") {
+    let posts = yanderePoolPosts.get(pool.id);
+    if (!posts) {
+      await getPool("yandere", pool.id);
+      posts = yanderePoolPosts.get(pool.id) ?? [];
+    }
+    return posts
+      .slice(0, MAX_POOL_POSTS)
+      .map(yanderePost)
+      .filter((p): p is BooruPost => !!p);
+  }
   const ids = pool.postIds.slice(0, MAX_POOL_POSTS);
   const byId = new Map<string, BooruPost>();
   // Danbooru's ordpool: returns the pool in order; e621's pool: is newest
