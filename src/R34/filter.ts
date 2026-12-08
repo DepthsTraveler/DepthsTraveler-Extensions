@@ -1,5 +1,8 @@
 import type { BooruPost } from "./models";
 
+export const SERVER_EXCLUSIONS = [
+];
+
 function normalize(tag: string): string {
   return tag.trim().toLowerCase().replace(/^-/, "").replace(/\s+/g, "_");
 }
