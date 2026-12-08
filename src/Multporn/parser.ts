@@ -44,18 +44,16 @@ function absolute(url: string | undefined): string {
   return url;
 }
 
-/** Items on the site's list pages (New, Best, Updated, search, pictures), all layouts. */
+/** Items on the site's list pages (New, Best, Updated, search), both layouts. */
 export function parseList(html: string): { items: ListItem[]; hasNext: boolean } {
   const $ = cheerio.load(html);
   const items: ListItem[] = [];
   const seen = new Set<string>();
-  $(".view-content .views-field-title a, .view-content .views-field-name a, .view-content td strong a").each((_, el) => {
+  $(".view-content .views-field-title a, .view-content td strong a").each((_, el) => {
     const href = $(el).attr("href") ?? "";
     if (!href.startsWith("/") || href.startsWith("//")) return;
     const path = href.slice(1).split("?")[0] ?? "";
     if (!path || seen.has(path)) return;
-    // Skip tag, search and index links that share the same container.
-    if (/^(category|tag|search|alphabetical|author_index|user\/)/.test(path)) return;
     seen.add(path);
     const cell = $(el).closest(".views-row, td");
     const img = cell.find("img").first();
@@ -65,28 +63,6 @@ export function parseList(html: string): { items: ListItem[]; hasNext: boolean }
     items.push({ path, title: $(el).text().trim(), cover });
   });
   return { items, hasNext: $(".pager-next a").length > 0 };
-}
-
-/**
- * Album links on a picture category page that itself has no gallery but lists
- * its albums as child pages. Used for the Artist Albums flow.
- */
-export function parseAlbumLinks(html: string): { path: string; name: string }[] {
-  const $ = cheerio.load(html);
-  const links: { path: string; name: string }[] = [];
-  const seen = new Set<string>();
-  $("a[href]").each((_, el) => {
-    const href = ($(el).attr("href") ?? "").split("?")[0] ?? "";
-    if (!href.startsWith("/") || seen.has(href)) return;
-    const path = href.slice(1);
-    if (!path) return;
-    const text = $(el).text().trim();
-    const isAlbum = /_album|_gallery|\/album\/|\/gallery\//i.test(path) || /^album/i.test(text) || /gallery/i.test(text);
-    if (!isAlbum) return;
-    seen.add(href);
-    links.push({ path, name: text });
-  });
-  return links;
 }
 
 export function parseComic(html: string): ComicInfo {
@@ -189,4 +165,72 @@ export function parseIndex(html: string, prefix: string): { items: { path: strin
     items.push({ path, name });
   });
   return { items, hasNext: $(".pager-next a").length > 0 };
+}
+
+// --- Picture‑section parsing -------------------------------------------------
+
+/** The picture listing pages (Pictures, Hentai, GIF, Artist Albums) use a grid of links. */
+export function parsePictureGrid(html: string): { items: ListItem[]; hasNext: boolean } {
+  const $ = cheerio.load(html);
+  const items: ListItem[] = [];
+  const seen = new Set<string>();
+
+  // Each cell contains a link with the category name and a preview image.
+  $(".view-content .views-field-name a, .view-content .views-field-title a, .view-content td > div > strong > a").each((_, el) => {
+    const href = ($(el).attr("href") ?? "").split("?")[0] ?? "";
+    if (!href.startsWith("/")) return;
+    const path = href.slice(1);
+    if (!path || seen.has(path)) return;
+
+    const cell = $(el).closest("td");
+    const img = cell.find("img").first();
+    const cover = absolute(img.attr("src")) || "";
+
+    seen.add(path);
+    items.push({ path, title: $(el).text().trim(), cover });
+  });
+
+  return { items, hasNext: $(".pager-next a").length > 0 };
+}
+
+/** From a category page (e.g. /pictures/a_hat_in_time) find the album link. */
+export function parsePictureAlbumLink(html: string): string | undefined {
+  const $ = cheerio.load(html);
+  // The album link is the first link inside .views-field-title or .views-field-name
+  // that points to “…_album”.
+  const href = $(".views-field-title a[href*='_album'], .views-field-name a[href*='_album']").first().attr("href");
+  return href ? href.replace(/^\//, "") : undefined;
+}
+
+/** Cover, title, rating, views etc. from a picture category page. */
+export function parsePictureInfo(html: string, path: string): ComicInfo {
+  const $ = cheerio.load(html);
+  const title = $("h1#page-title").text().trim() || $("title").text().split("|")[0]?.trim() || path.split("/").pop() || "";
+  const cover = absolute($('meta[property="og:image"]').attr("content") ?? "");
+  const plain = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+
+  const rating = Number(plain.match(/Average:\s*([\d.]+)/)?.[1]);
+  const votes   = Number(plain.match(/\(\s*([\d,]+)\s*votes?\s*\)/)?.[1].replace(/,/g, ""));
+  const views   = Number(plain.match(/([\d,]+)\s*views\b/)?.[1].replace(/,/g, ""));
+
+  // Picture categories have no real tags, but we keep the structure so the
+  // existing filter can run.
+  const tags: { slug: string; name: string }[] = [];
+
+  return {
+    title,
+    cover,
+    tags,
+    authors: [],
+    sections: [],
+    status: "Completed",          // pictures are always static albums
+    galleryUrl: undefined,        // set later from the album page
+    authorPaths: [],
+    crumbs: [],
+    languageField: undefined,
+    rating: Number.isFinite(rating) ? rating : undefined,
+    votes: Number.isFinite(votes) ? votes : undefined,
+    views: Number.isFinite(views) ? views : undefined,
+    pageCount: undefined,
+  };
 }
