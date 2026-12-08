@@ -2,7 +2,7 @@ import { ContentRating, SourceIntents, type ExtensionInfo } from "@paperback/typ
 
 export default {
   name: "Multporn",
-  description: "Porn comics, hentai manga and pictures from multporn.net.",
+  description: "Porn comics and hentai manga from multporn.net.",
   version: "2.0.0",
   icon: "icon.png",
   language: "en",
