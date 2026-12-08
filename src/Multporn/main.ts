@@ -756,3 +756,4 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
         id: "sections",
         title: "Section",
         tags: info.sections.map((s) => ({ id: toMangaId(s.replace(/\s+/g, "_")) || "section", title: s })),
+    }
