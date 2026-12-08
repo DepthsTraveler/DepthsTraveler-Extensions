@@ -13,10 +13,8 @@ export const BUILTIN_ROWS = [
   { id: "updated-comics", title: "Updated Comics" },
   { id: "updated-manga", title: "Updated Manga" },
   { id: "random", title: "Random" },
-  { id: "pictures", title: "Pictures" },
-  { id: "hentai", title: "Hentai Pictures" },
-  { id: "gif", title: "GIFs" },
-  { id: "authors", title: "Artist Albums" },
+  { id: "user-uploads", title: "User Uploads" },
+  { id: "hentai-manga", title: "Hentai Manga" },
 ];
 
 export function getBuiltinRows(): string[] {
