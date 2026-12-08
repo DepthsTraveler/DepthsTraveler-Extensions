@@ -27,7 +27,7 @@ export function searchAsksForExcluded(tags: string[]): boolean {
  * "tagme"), so it isn't shown until the site's taggers get to it.
  */
 const NON_CONTENT = /^(tagme|tagme_.*|tag_me|.*_request|.*_needed|highres|absurdres|incredibly_absurdres|lowres|jpeg_artifacts|md5_mismatch|resized|scan|screencap|wallpaper|translated|translation_.*|commentary.*|bad_id|bad_.*_id|duplicate|official_art|sample|resolution_mismatch|\d{4}|.*_text)$/;
-const MIN_CONTENT_TAGS = 0;
+const MIN_CONTENT_TAGS = 2;
 
 export function hasEnoughTags(post: BooruPost): boolean {
   let count = 0;
