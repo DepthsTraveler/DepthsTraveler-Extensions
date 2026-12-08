@@ -30,6 +30,7 @@ import {
   absolute,
   parseComic,
   parseGallery,
+  parseImages,
   parseIndex,
   parseList,
   parsePictureAlbums,
@@ -107,7 +108,7 @@ const SECTION_LOOKUPS: Lookup[] = [
     id: "albums",
     label: "Artist Albums",
     prefix: "authors_albums/",
-    index: (_l, page) => `/authors?r=4${page ? `?page=${page}` : ""}`,
+    index: (_l, page) => `/authors?r=4${page ? `&page=${page}` : ""}`,
     keep: "authors_albums/",
   },
 ];
@@ -724,32 +725,41 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     const isPicture = PICTURE_RE.test(path);
 
     if (isPicture) {
-      // Fetch the category page, parse all albums within it.
       const html = await this.fetchText(`${BASE}/${path}`);
       const info = parsePictureInfo(html, path);
       let albums = parsePictureAlbums(html);
 
-      // If the category page itself is the album, treat it as a single chapter.
-      if (albums.length === 0 && /"configUrl":"/.test(html)) {
-        albums = [{ path, title: info.title }];
+      // Fallback: If no distinct albums are found, treat the current page as a single album.
+      if (albums.length === 0) {
+        const hasJuicebox = /"configUrl":"/.test(html);
+        const hasImages = parseImages(html).length > 0;
+        
+        if (hasJuicebox || hasImages) {
+          albums = [{ path, title: info.title }];
+        } else {
+          throw new Error("No albums or images found in this category.");
+        }
       }
 
-      if (!albums.length) throw new Error("No albums found in this category.");
-
-      // Fetch page counts for each album concurrently in small batches.
+      // Fetch page counts for each album
       const counts: number[] = [];
       for (let i = 0; i < albums.length; i += 6) {
         const batch = albums.slice(i, i + 6);
         const batchCounts = await Promise.all(batch.map(async (album) => {
           try {
             const albumHtml = await this.fetchText(`${BASE}/${album.path}`);
+            // Try Juicebox first
             const config = albumHtml.match(/"configUrl":"([^"]+)"/)?.[1]?.replace(/\\\//g, "/");
             if (config) {
               const xml = await this.fetchText(absolute(config));
               return parseGallery(xml).length;
             }
-          } catch {}
-          return 0;
+            // Fallback to direct <img> parsing
+            return parseImages(albumHtml).length;
+          } catch (e) {
+            if (e instanceof CloudflareError) throw e;
+            return 0;
+          }
         }));
         counts.push(...batchCounts);
       }
@@ -792,20 +802,35 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     const path = at > 0 ? toPath(chapter.chapterId.slice(0, at)) : toPath(chapter.sourceManga.mangaId);
     const isPicture = PICTURE_RE.test(path);
     
-    let galleryUrl = "";
     if (isPicture) {
       const albumHtml = await this.fetchText(`${BASE}/${path}`);
+      
+      // Try to find Juicebox config first
       const config = albumHtml.match(/"configUrl":"([^"]+)"/)?.[1]?.replace(/\\\//g, "/");
-      if (config) galleryUrl = absolute(config);
-    } else {
-      const info = await this.loadComic(path);
-      galleryUrl = info.galleryUrl ?? "";
+      let pages;
+      
+      if (config) {
+        pages = parseGallery(await this.fetchText(absolute(config)));
+      }
+      
+      // Fallback: parse images directly from HTML
+      if (!pages || pages.length === 0) {
+        pages = parseImages(albumHtml);
+      }
+
+      if (pages.length === 0) throw new Error("No images found on this page.");
+      
+      const originals = getUseOriginals();
+      return {
+        id: chapter.chapterId,
+        mangaId: chapter.sourceManga.mangaId,
+        pages: pages.map((p) => (originals ? p.original : p.large)),
+      };
     }
 
-    if (!galleryUrl) throw new Error("This chapter has no pages.");
-    
-    const pages = parseGallery(await this.fetchText(galleryUrl));
-    if (!pages.length) throw new Error("This chapter has no pages.");
+    const info = await this.loadComic(path);
+    const pages = parseGallery(await this.fetchText(info.galleryUrl ?? ""));
+    if (!pages.length) throw new Error("This comic has no pages.");
     const originals = getUseOriginals();
     return {
       id: chapter.chapterId,
