@@ -2,7 +2,6 @@ import { AdvancedSearchForm, Section, SelectRow, ToggleRow, type JSONObject } fr
 import { PAGES_OPTIONS, RATING_OPTIONS, STATUS_OPTIONS } from "./filterOptions";
 import { getDefaultFilters } from "./settings";
 
-/** The site's list pages sort by these (its sort_by values). */
 export const SORTS = [
   { id: "created", title: "Date" },
   { id: "title", title: "Title" },
