@@ -1,5 +1,14 @@
 import type { BooruPost } from "./models";
 
+/**
+ * Content that sexualizes minors is never shown. These tags are sent as
+ * exclusions on sites that accept them, checked on every post before it is
+ * displayed, and searches for them return nothing. There is no setting for this.
+ */
+const EXCLUDED_TAGS = new Set([
+]);
+
+/** Tags most likely to match, sent as exclusions where a site's tag limit allows. */
 export const SERVER_EXCLUSIONS = [
 ];
 
@@ -14,11 +23,6 @@ export function isExcludedTag(tag: string): boolean {
 /** True when a search asks for excluded content (negated tags are fine). */
 export function searchAsksForExcluded(tags: string[]): boolean {
   return tags.some((tag) => !tag.startsWith("-") && isExcludedTag(tag));
-}
-
-export function isAllowed(post: BooruPost, hiddenTags: Set<string>): boolean {
-  if (!hasEnoughTags(post)) return false;
-  return !post.tags.some((tag) => isExcludedTag(tag) || hiddenTags.has(normalize(tag)));
 }
 
 export function parseTagList(text: string): Set<string> {
