@@ -78,7 +78,7 @@ const SECTION_LOOKUPS: Lookup[] = [
     id: "pictures",
     label: "Pictures",
     prefix: "pictures/",
-    index: (_l, page) => `/alphabetical_order_pictures/${l}`,
+    index: (_l, page) => `/pictures/${l}`,
     keep: "pictures",
   },
 ];
@@ -123,7 +123,7 @@ const ARTIST_LOOKUPS: Lookup[] = [
     id: "pictures",
     label: "Pictures",
     prefix: "authors/",
-    index: (l, page) => `/alphabetical_order_authors/${l}${page ? `?page=${page}` : ""}`,
+    index: (l, page) => `/authors_albums/alphabetical/${l}${page ? `?page=${page}` : ""}`,
     keep: "pictures",
   },
   {
