@@ -64,7 +64,8 @@ interface Lookup {
   keep: string;
 }
 
-const PICTURE_RE = /^(pictures|hentai|gif|authors_albums)\//;
+// Added optional 's' to pictures to catch any singular URL redirects
+const PICTURE_RE = /^(pictures?|hentai|gif|authors_albums)\//;
 
 const SECTION_LOOKUPS: Lookup[] = [
   { id: "comics", label: "Comics", prefix: "comics/", index: (l) => `/alphabetical_order_comics/${l}`, keep: "comics/" },
@@ -729,7 +730,6 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
       const info = parsePictureInfo(html, path);
       
       // If the page has a Juicebox config, it's a single album (e.g. GIFs, some pictures).
-      // Ignore any links to other albums to prevent unwanted chapters.
       let albums = /"configUrl":"/.test(html) ? [] : parsePictureAlbums(html);
       
       // Fallback: If no distinct albums are found, treat the current page as a single album.
@@ -751,13 +751,11 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
         const batchCounts = await Promise.all(batch.map(async (album) => {
           try {
             const albumHtml = await this.fetchText(`${BASE}/${album.path}`);
-            // Try Juicebox first
             const config = albumHtml.match(/"configUrl":"([^"]+)"/)?.[1]?.replace(/\\\//g, "/");
             if (config) {
               const xml = await this.fetchText(absolute(config));
               return parseGallery(xml).length;
             }
-            // Fallback to direct <img> parsing
             return parseImages(albumHtml).length;
           } catch (e) {
             if (e instanceof CloudflareError) throw e;
@@ -807,8 +805,6 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     
     if (isPicture) {
       const albumHtml = await this.fetchText(`${BASE}/${path}`);
-      
-      // Try to find Juicebox config first
       const config = albumHtml.match(/"configUrl":"([^"]+)"/)?.[1]?.replace(/\\\//g, "/");
       let pages;
       
@@ -816,7 +812,6 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
         pages = parseGallery(await this.fetchText(absolute(config)));
       }
       
-      // Fallback: parse images directly from HTML
       if (!pages || pages.length === 0) {
         pages = parseImages(albumHtml);
       }
