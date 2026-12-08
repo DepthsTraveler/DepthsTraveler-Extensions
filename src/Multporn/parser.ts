@@ -57,8 +57,6 @@ export function parseList(html: string): { items: ListItem[]; hasNext: boolean }
     seen.add(path);
     const cell = $(el).closest(".views-row, td");
     const img = cell.find("img").first();
-    // Lists show some explicit covers through a blurred image style; the
-    // comic's own page shows them unblurred, so ask for the normal list size.
     const cover = absolute(img.attr("src")).replace(/\/styles\/blur_[a-z0-9_]+\//, "/styles/search_comics/");
     items.push({ path, title: $(el).text().trim(), cover });
   });
@@ -69,18 +67,13 @@ export function parseComic(html: string): ComicInfo {
   const $ = cheerio.load(html);
   const title = $("h1#page-title").text().trim() || $("title").text().split("|")[0]?.trim() || "";
   const tags: { slug: string; name: string }[] = [];
-  // Comics and manga keep tags in a *category* field, gay comics in field-gay-tags.
   $('.field[class*="field-name-field-"][class*="categor"] a[href], .field[class*="field-name-field-"][class*="-tags"] a[href]').each((_, el) => {
     const href = $(el).attr("href") ?? "";
     const slug = href.match(/^\/category[a-z_]*\/([^/?#]+)/)?.[1];
     if (slug) tags.push({ slug: decodeURIComponent(slug), name: $(el).text().trim() });
   });
   const names = (selector: string) =>
-    $(selector)
-      .find("a")
-      .toArray()
-      .map((el) => $(el).text().trim())
-      .filter(Boolean);
+    $(selector).find("a").toArray().map((el) => $(el).text().trim()).filter(Boolean);
   const authorFields = '.field[class*="field-name-field-author"], .field[class*="field-name-field-artist"]';
   const authors = names(authorFields);
   const authorPaths = $(authorFields)
@@ -88,10 +81,7 @@ export function parseComic(html: string): ComicInfo {
     .toArray()
     .map((el) => ($(el).attr("href") ?? "").split("?")[0]?.replace(/^\//, "") ?? "")
     .filter((p) => /^(authors[a-z_]*|user_content\/artists)\/[^/]+$/.test(p));
-  const crumbs = $('[typeof="v:Breadcrumb"] a, .breadcrumb a')
-    .toArray()
-    .map((el) => $(el).text().trim())
-    .filter(Boolean);
+  const crumbs = $('[typeof="v:Breadcrumb"] a, .breadcrumb a').toArray().map((el) => $(el).text().trim()).filter(Boolean);
   const languageField = $('.field[class*="language"] a').first().text().trim() || undefined;
   const number = (text: string | undefined) => {
     const n = Number((text ?? "").replace(/,/g, ""));
@@ -102,7 +92,6 @@ export function parseComic(html: string): ComicInfo {
   const votes = number(plain.match(/\(\s*([\d,]+)\s*votes?\s*\)/)?.[1]);
   const views = number(plain.match(/([\d,]+)\s*views\b/)?.[1]);
   const thumbs = (html.match(/<p class="jb-image">/g) ?? []).length;
-  // Unfinished comics are also filed under an "Ongoing" section.
   const sectionLinks = $('.field[class*="group"], .field[class*="field-name-field-section"]').find("a").toArray();
   const ongoing = sectionLinks.some((el) => /\/ongoings?\b/i.test($(el).attr("href") ?? ""));
   const sections = sectionLinks
@@ -111,8 +100,6 @@ export function parseComic(html: string): ComicInfo {
     .filter(Boolean);
   const status = ongoing ? "Ongoing" : "Completed";
   const config = html.match(/"configUrl":"([^"]+)"/)?.[1]?.replace(/\\\//g, "/");
-  // Some uploads have no og:image; then use the first page. The page list sits
-  // inside <noscript>, which cheerio reads as text, so it's matched directly.
   const cover =
     $('meta[property="og:image"]').attr("content") ||
     html.match(/<p class="jb-image"><img src="([^"]+)"/)?.[1] ||
@@ -155,7 +142,6 @@ export function parseImages(html: string): GalleryPage[] {
   const images: GalleryPage[] = [];
   const seen = new Set<string>();
 
-  // Target common image containers for galleries
   $('.field-item img, .gallery-item img, .view-content img, .jb-image img, article img').each((_, el) => {
     const src = $(el).attr('src') || $(el).attr('data-src') || $(el).attr('data-lazy-src');
     if (!src || !src.match(/\.(jpe?g|png|gif|webp)/i)) return;
@@ -170,49 +156,41 @@ export function parseImages(html: string): GalleryPage[] {
   return images;
 }
 
-/** Named links on an index page (series or artists) whose address starts with prefix. */
+/** 
+ * Named links on an index page whose address starts with prefix. 
+ * Now scans all links and normalizes them to be robust across all site sections.
+ */
 export function parseIndex(html: string, prefix: string): { items: { path: string; name: string }[]; hasNext: boolean } {
   const $ = cheerio.load(html);
   const items: { path: string; name: string }[] = [];
   const seen = new Set<string>();
-  $(".view-content a[href]").each((_, el) => {
-    const href = ($(el).attr("href") ?? "").split("?")[0] ?? "";
+  
+  $("a[href]").each((_, el) => {
+    let href = ($(el).attr("href") ?? "").split("?")[0] ?? "";
     const name = $(el).text().trim();
-    if (!name || !href.startsWith(`/${prefix}`)) return;
+    if (!name) return;
+    
+    // Normalize relative URLs
+    if (!href.startsWith("/") && !href.startsWith("http")) href = `/${href}`;
+    if (href.startsWith("http")) {
+      try {
+        href = new URL(href).pathname;
+      } catch {}
+    }
+    
+    if (!href.startsWith(`/${prefix}`)) return;
     const path = href.slice(1);
+    
     // One level below the prefix: "manga/x", "user_content/artists/x".
     if (path.split("/").length !== prefix.split("/").length || seen.has(path)) return;
     seen.add(path);
     items.push({ path, name });
   });
+  
   return { items, hasNext: $(".pager-next a").length > 0 };
 }
 
 // --- Picture‑section parsing -------------------------------------------------
-
-/** The picture listing pages (Pictures, Hentai, GIF, Artist Albums) use a grid of links. */
-export function parsePictureGrid(html: string): { items: ListItem[]; hasNext: boolean } {
-  const $ = cheerio.load(html);
-  const items: ListItem[] = [];
-  const seen = new Set<string>();
-
-  // Each cell contains a link with the category name and a preview image.
-  $(".view-content .views-field-name a, .view-content .views-field-title a, .view-content td > div > strong > a").each((_, el) => {
-    const href = ($(el).attr("href") ?? "").split("?")[0] ?? "";
-    if (!href.startsWith("/")) return;
-    const path = href.slice(1);
-    if (!path || seen.has(path)) return;
-
-    const cell = $(el).closest("td");
-    const img = cell.find("img").first();
-    const cover = absolute(img.attr("src")) || "";
-
-    seen.add(path);
-    items.push({ path, title: $(el).text().trim(), cover });
-  });
-
-  return { items, hasNext: $(".pager-next a").length > 0 };
-}
 
 /** From a category page (e.g. /pictures/a_hat_in_time) find all album links. */
 export function parsePictureAlbums(html: string): { path: string; title: string }[] {
@@ -220,8 +198,8 @@ export function parsePictureAlbums(html: string): { path: string; title: string 
   const albums: { path: string; title: string }[] = [];
   const seen = new Set<string>();
 
-  // Strictly look inside .view-content for album links to avoid sidebars/related sections
-  $('.view-content a[href*="_album"], .view-content .views-field-title a, .view-content .views-field-name a').each((_, el) => {
+  // Grab any links within the main content area to avoid sidebars.
+  $('.view-content a[href], .view-content .views-field-title a, .view-content .views-field-name a').each((_, el) => {
     const href = ($(el).attr("href") ?? "").split("?")[0] ?? "";
     if (!href.startsWith("/")) return;
     const path = href.slice(1);
@@ -241,15 +219,19 @@ export function parsePictureAlbums(html: string): { path: string; title: string 
 export function parsePictureInfo(html: string, path: string): ComicInfo {
   const $ = cheerio.load(html);
   const title = $("h1#page-title").text().trim() || $("title").text().split("|")[0]?.trim() || path.split("/").pop() || "";
-  const cover = absolute($('meta[property="og:image"]').attr("content") ?? "");
+  
+  // Robust cover extraction with multiple fallbacks
+  const coverMeta = $('meta[property="og:image"]').attr("content");
+  const coverImg = $('.view-content img, .jb-image img, .field-item img, article img').first().attr("src");
+  const coverFallback = html.match(/<img[^>]+src="([^"]+)"/)?.[1];
+  const cover = absolute(coverMeta || coverImg || coverFallback || "");
+  
   const plain = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 
   const rating = Number(plain.match(/Average:\s*([\d.]+)/)?.[1]);
   const votes   = Number(plain.match(/\(\s*([\d,]+)\s*votes?\s*\)/)?.[1].replace(/,/g, ""));
   const views   = Number(plain.match(/([\d,]+)\s*views\b/)?.[1].replace(/,/g, ""));
 
-  // Picture categories have no real tags, but we keep the structure so the
-  // existing filter can run.
   const tags: { slug: string; name: string }[] = [];
 
   return {
@@ -258,8 +240,8 @@ export function parsePictureInfo(html: string, path: string): ComicInfo {
     tags,
     authors: [],
     sections: [],
-    status: "Completed",          // pictures are always static albums
-    galleryUrl: undefined,        // set later from the album page
+    status: "Completed",
+    galleryUrl: undefined,
     authorPaths: [],
     crumbs: [],
     languageField: undefined,
