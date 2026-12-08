@@ -74,6 +74,13 @@ const SECTION_LOOKUPS: Lookup[] = [
     index: (_l, page) => `/user_content/sections${page ? `?page=${page}` : ""}`,
     keep: "mp",
   },
+  {
+    id: "pictures",
+    label: "Pictures",
+    prefix: "pictures/",
+    index: (_l, page) => `/alphabetical_order_pictures/${l}`,
+    keep: "pictures",
+  },
 ];
 
 const CHARACTER_LOOKUPS: Lookup[] = [
@@ -113,6 +120,13 @@ const ARTIST_LOOKUPS: Lookup[] = [
     keep: "mp",
   },
   {
+    id: "pictures",
+    label: "Pictures",
+    prefix: "authors/",
+    index: (l, page) => `/alphabetical_order_authors/${l}${page ? `?page=${page}` : ""}`,
+    keep: "pictures",
+  },
+  {
     id: "manga",
     label: "Manga",
     prefix: "authors_hentai_comics/",
@@ -139,13 +153,16 @@ const SEARCH_MODES: SortingOption[] = [
   { id: "artist-comics", label: "Artist: Comics" },
   { id: "artist-gay", label: "Artist: Gay" },
   { id: "artist-uploads", label: "Artist: Uploads" },
+  { id: "artist-pictures", label: "Artist: Pictures" },
   { id: "artist-manga", label: "Author: Manga" },
+  { id: "gif-pictures", label: "GIF: Pictures" },
+  { id: "hentai-pictures", label: "Hentai: Pictures" },
   { id: "tag-all", label: "Tag: All" },
   ...TAG_PAGES.map((t) => ({ id: `tag-${t.id}`, label: `Tag: ${t.label}` })),
 ];
 
 /** Readable kinds of item from the site's own search; anything else (videos, games, pictures) is skipped. */
-const TITLE_KINDS = [/^comics\//, /^hentai_manga\//, /^gay_porn_comics\//, /^mp\d+$/];
+const TITLE_KINDS = [/^comics\//, /^hentai_manga\//, /^gay_porn_comics\//, /^pictures\// /^mp\d+$/];
 
 /** A title search keeps reading result pages until it has this many comics. */
 const MIN_TITLE_RESULTS = 10;
@@ -219,6 +236,8 @@ const SECTIONS: { id: string; title: string; path: string }[] = [
   { id: "new", title: "New", path: "/new?rule34=2" },
   { id: "best", title: "Best", path: "/best?rule34=2" },
   { id: "updated-comics", title: "Updated Comics", path: "/updated_comics" },
+  { id: "user-uploads", title: "User Uploads", path: "/user_content" },
+  { id: "hentai-manga", title: "Hentai Manga", path: "/new?type=3" },
   { id: "updated-manga", title: "Updated Manga", path: "/updated_manga" },
   // A fresh random set on every load; it has no pages, so scrolling just loads another set.
   { id: "random", title: "Random", path: "/random?rule34=2" },
