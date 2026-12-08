@@ -419,8 +419,20 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     const info = parsePictureInfo(html, path);
     // If the page itself has a Juicebox config, the page IS the album. Some
     // picture pages instead link to a separate “…_album” address.
-    if (/"configUrl":"/.test(html)) info.galleryUrl = path;
-    else info.galleryUrl = parsePictureAlbumLink(html);
+    let albumHtml = html;
+    if (!/"configUrl":"/.test(html)) {
+      const albumPath = parsePictureAlbumLink(html);
+      if (albumPath) {
+        albumHtml = await this.fetchText(`${BASE}/${albumPath}`);
+      }
+    }
+    
+    const config = albumHtml.match(/"configUrl":"([^"]+)"/)?.[1]?.replace(/\\\//g, "/");
+    if (config) {
+      info.galleryUrl = absolute(config);
+      const thumbs = (albumHtml.match(/<p class="jb-image">/g) ?? []).length;
+      info.pageCount = thumbs || undefined;
+    }
     return info;
   }
 
@@ -756,4 +768,184 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
         id: "sections",
         title: "Section",
         tags: info.sections.map((s) => ({ id: toMangaId(s.replace(/\s+/g, "_")) || "section", title: s })),
+      });
     }
+    const numbers = [
+      info.views !== undefined ? `${info.views.toLocaleString("en-US")} views` : "",
+      info.rating !== undefined ? `rated ${info.rating} out of 5${info.votes !== undefined ? ` (${info.votes} votes)` : ""}` : "",
+    ].filter(Boolean);
+    const about = [
+      info.authors.length ? `By ${info.authors.join(", ")}.` : "",
+      info.sections.length ? `${info.sections.join(", ")}.` : "",
+      numbers.length ? `${numbers.join(", ")}.`.replace(/^./, (c) => c.toUpperCase()) : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return {
+      mangaId,
+      mangaInfo: {
+        primaryTitle: info.title,
+        secondaryTitles: [],
+        thumbnailUrl: info.cover || `${BASE}/favicon.png`,
+        synopsis: about || (isPicture ? "Picture album on multporn.net." : "Comic on multporn.net."),
+        author: info.authors.join(", ") || undefined,
+        contentRating: ContentRating.ADULT,
+        status: info.status,
+        tagGroups,
+        shareUrl: `${BASE}/${toPath(mangaId)}`,
+      },
+    };
+  }
+
+  /**
+   * Other parts of the same series: comics by the same artist whose titles
+   * share the same start before a part number. Found with the site's search
+   * for that title start, then checked like any list.
+   */
+  private async seriesParts(path: string, info: ComicInfo): Promise<{ path: string; info: ComicInfo }[]> {
+    const self = { path, info };
+    const { base } = seriesKey(info.title);
+    if (base.length < 3 || !info.authorPaths.length) return [self];
+    const query = info.title.replace(/&#0?39;/g, "'").split(/[\s:,\-–]+(?:part|chapter|ch\.?|vol\.?|volume|episode|book|issue|#)?\s*\d/i)[0] ?? info.title;
+    let items: ListItem[];
+    try {
+      items = parseList(await this.fetchText(`${BASE}/search?search_api_views_fulltext=${encodeURIComponent(query)}`)).items;
+    } catch (e) {
+      if (e instanceof CloudflareError) throw e;
+      return [self];
+    }
+    const kind = (p: string) => (p.includes("/") ? p.split("/")[0] : "mp");
+    const candidates = items
+      .filter((item) => item.path !== path && kind(item.path) === kind(path) && seriesKey(item.title).base === base)
+      .slice(0, MAX_PARTS);
+    const authors = new Set(info.authorPaths);
+    const parts = (await this.readable(candidates))
+      .filter(({ info: other }) => other.authorPaths.some((a) => authors.has(a)))
+      .map(({ item, info: other }) => ({ path: item.path, info: other }));
+    return [self, ...parts].sort((a, b) => {
+      const pa = seriesKey(a.info.title).part ?? 1;
+      const pb = seriesKey(b.info.title).part ?? 1;
+      return pa - pb || a.info.title.length - b.info.title.length || a.info.title.localeCompare(b.info.title);
+    });
+  }
+
+  private async pageCount(info: ComicInfo): Promise<number> {
+    return parseGallery(await this.fetchText(info.galleryUrl ?? "")).length;
+  }
+
+  /**
+   * One chapter per part of the series (just one for a standalone comic). The
+   * chapter ID includes the page count, so when pages are added to an ongoing
+   * comic, a library update sees a new chapter.
+   */
+  async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
+    const path = toPath(sourceManga.mangaId);
+    const isPicture = PICTURE_RE.test(path);
+
+    if (isPicture) {
+      const info = await this.pictureInfo(path);
+      if (!info.galleryUrl) throw new Error("No album found.");
+      return [{
+        chapterId: `${toMangaId(path)}@${info.pageCount ?? 0}`,
+        sourceManga,
+        title: `Album (${info.pageCount ?? 0} pages)`,
+        chapNum: 1,
+        langCode: "en",
+        sortingIndex: 0,
+      }];
+    }
+
+    const info = await this.loadComic(path);
+    const found = await this.seriesParts(path, info);
+    // Read every part fresh, so a part with new pages gets a new chapter ID.
+    const parts: { path: string; info: ComicInfo }[] = [];
+    for (let i = 0; i < found.length; i += 6) {
+      parts.push(
+        ...(await Promise.all(
+          found.slice(i, i + 6).map(async (p) => (p.path === path ? p : { path: p.path, info: await this.comic(p.path, true).catch(() => p.info) })),
+        )),
+      );
+    }
+    this.cache.flush();
+    const counts: number[] = [];
+    for (const part of parts) counts.push(part.info.pageCount ?? (await this.pageCount(part.info).catch(() => 0)));
+    return parts.map((part, i) => ({
+      chapterId: `${toMangaId(part.path)}@${counts[i] ?? 0}`,
+      sourceManga,
+      title: `${parts.length > 1 ? part.info.title : "Comic"} (${counts[i] ?? 0} pages)`,
+      chapNum: i + 1,
+      langCode: "en",
+      sortingIndex: i,
+    }));
+  }
+
+  async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
+    // "comics/adult_time_2@24"; chapters saved before 1.6.0 were just "1".
+    const at = chapter.chapterId.lastIndexOf("@");
+    const path = at > 0 ? toPath(chapter.chapterId.slice(0, at)) : toPath(chapter.sourceManga.mangaId);
+    const isPicture = PICTURE_RE.test(path);
+    
+    const info = isPicture ? await this.pictureInfo(path) : await this.loadComic(path);
+    if (!info.galleryUrl) throw new Error("This comic has no pages.");
+    
+    const pages = parseGallery(await this.fetchText(info.galleryUrl));
+    if (!pages.length) throw new Error("This comic has no pages.");
+    const originals = getUseOriginals();
+    return {
+      id: chapter.chapterId,
+      mangaId: chapter.sourceManga.mangaId,
+      pages: pages.map((p) => (originals ? p.original : p.large)),
+    };
+  }
+
+  // Settings ------------------------------------------------------------------------
+
+  async getSettingsForm(): Promise<Form> {
+    return new MultpornSettingsForm(checkSites);
+  }
+}
+
+export const Multporn = new MultpornExtension();
+
+/** Settings' Check site: the New list, then one comic's pages. */
+const checkSites = async (): Promise<{ name: string; status: string }[]> => {
+  const withTimeout = <T,>(work: Promise<T>) =>
+    Promise.race([
+      work,
+      Application.sleep(20).then(() => {
+        throw new Error("timeout");
+      }),
+    ]);
+  const explain = (e: unknown) => {
+    if (e instanceof CloudflareError) return "Cloudflare check needed";
+    const message = (e as Error).message ?? "";
+    return /timeout/i.test(message) ? "Not responding" : `Error: ${message.slice(0, 60)}`;
+  };
+  let first: string | undefined;
+  let list: string;
+  try {
+    const result = await withTimeout(Multporn.getDiscoverSectionItems({ id: "new" } as DiscoverSection, undefined));
+    first = (result.items[0] as { mangaId?: string } | undefined)?.mangaId;
+    list = result.items.length ? `Working (${result.items.length} comics)` : "No comics came back";
+  } catch (e) {
+    list = explain(e);
+  }
+  let pages = "Not checked";
+  if (first) {
+    try {
+      const manga = await withTimeout(Multporn.getMangaDetails(first));
+      const chapters = await withTimeout(Multporn.getChapters(manga));
+      const chapter = chapters[0];
+      const details = chapter ? await withTimeout(Multporn.getChapterDetails(chapter)) : undefined;
+      const count = details && "pages" in details ? details.pages.length : 0;
+      pages = count ? `Working (${count} pages)` : "No pages came back";
+    } catch (e) {
+      pages = explain(e);
+    }
+  }
+  return [
+    { name: "New list", status: list },
+    { name: "Comic pages", status: pages },
+  ];
+};
+setSiteChecker(checkSites);
