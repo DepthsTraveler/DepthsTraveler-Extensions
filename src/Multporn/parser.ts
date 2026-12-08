@@ -193,13 +193,24 @@ export function parsePictureGrid(html: string): { items: ListItem[]; hasNext: bo
   return { items, hasNext: $(".pager-next a").length > 0 };
 }
 
-/** From a category page (e.g. /pictures/a_hat_in_time) find the album link. */
-export function parsePictureAlbumLink(html: string): string | undefined {
+/** From a category page (e.g. /pictures/a_hat_in_time) find all album links. */
+export function parsePictureAlbums(html: string): { path: string; title: string }[] {
   const $ = cheerio.load(html);
-  // The album link is the first link inside .views-field-title or .views-field-name
-  // that points to “…_album”.
-  const href = $(".views-field-title a[href*='_album'], .views-field-name a[href*='_album']").first().attr("href");
-  return href ? href.replace(/^\//, "") : undefined;
+  const albums: { path: string; title: string }[] = [];
+  const seen = new Set<string>();
+
+  $('.view-content a[href*="_album"], .views-field-title a[href*="_album"], .views-field-name a[href*="_album"]').each((_, el) => {
+    const href = ($(el).attr("href") ?? "").split("?")[0] ?? "";
+    if (!href.startsWith("/")) return;
+    const path = href.slice(1);
+    if (!path || seen.has(path)) return;
+    seen.add(path);
+
+    const title = $(el).text().trim() || path.split("/").pop()?.replace(/_album/gi, "").replace(/_/g, " ") || "Album";
+    albums.push({ path, title });
+  });
+
+  return albums;
 }
 
 /** Cover, title, rating, views etc. from a picture category page. */
