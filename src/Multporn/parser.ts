@@ -220,8 +220,8 @@ export function parsePictureAlbums(html: string): { path: string; title: string 
   const albums: { path: string; title: string }[] = [];
   const seen = new Set<string>();
 
-  // Expanded selector to catch more link patterns
-  $('.view-content a[href*="_album"], .views-field-title a[href*="_album"], .views-field-name a[href*="_album"], .views-field-title a, .views-field-name a').each((_, el) => {
+  // Strictly look inside .view-content for album links to avoid sidebars/related sections
+  $('.view-content a[href*="_album"], .view-content .views-field-title a, .view-content .views-field-name a').each((_, el) => {
     const href = ($(el).attr("href") ?? "").split("?")[0] ?? "";
     if (!href.startsWith("/")) return;
     const path = href.slice(1);
