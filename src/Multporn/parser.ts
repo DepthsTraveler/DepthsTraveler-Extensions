@@ -37,7 +37,7 @@ export interface GalleryPage {
   original: string;
 }
 
-function absolute(url: string | undefined): string {
+export function absolute(url: string | undefined): string {
   if (!url) return "";
   if (url.startsWith("//")) return `https:${url}`;
   if (url.startsWith("/")) return `${BASE}${url}`;
