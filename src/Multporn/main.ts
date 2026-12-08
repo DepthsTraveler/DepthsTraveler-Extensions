@@ -727,8 +727,11 @@ export class MultpornExtension implements ExtensionImpl<typeof pbconfig> {
     if (isPicture) {
       const html = await this.fetchText(`${BASE}/${path}`);
       const info = parsePictureInfo(html, path);
-      let albums = parsePictureAlbums(html);
-
+      
+      // If the page has a Juicebox config, it's a single album (e.g. GIFs, some pictures).
+      // Ignore any links to other albums to prevent unwanted chapters.
+      let albums = /"configUrl":"/.test(html) ? [] : parsePictureAlbums(html);
+      
       // Fallback: If no distinct albums are found, treat the current page as a single album.
       if (albums.length === 0) {
         const hasJuicebox = /"configUrl":"/.test(html);
