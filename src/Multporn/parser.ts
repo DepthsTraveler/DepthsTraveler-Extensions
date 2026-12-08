@@ -149,6 +149,27 @@ export function parseGallery(xml: string): GalleryPage[] {
     .filter((p) => p.large);
 }
 
+/** Extracts image URLs directly from <img> tags. Useful for picture and GIF albums. */
+export function parseImages(html: string): GalleryPage[] {
+  const $ = cheerio.load(html);
+  const images: GalleryPage[] = [];
+  const seen = new Set<string>();
+
+  // Target common image containers for galleries
+  $('.field-item img, .gallery-item img, .view-content img, .jb-image img, article img').each((_, el) => {
+    const src = $(el).attr('src') || $(el).attr('data-src') || $(el).attr('data-lazy-src');
+    if (!src || !src.match(/\.(jpe?g|png|gif|webp)/i)) return;
+    
+    const url = absolute(src);
+    if (seen.has(url)) return;
+    seen.add(url);
+    
+    images.push({ large: url, original: url });
+  });
+
+  return images;
+}
+
 /** Named links on an index page (series or artists) whose address starts with prefix. */
 export function parseIndex(html: string, prefix: string): { items: { path: string; name: string }[]; hasNext: boolean } {
   const $ = cheerio.load(html);
@@ -199,14 +220,17 @@ export function parsePictureAlbums(html: string): { path: string; title: string 
   const albums: { path: string; title: string }[] = [];
   const seen = new Set<string>();
 
-  $('.view-content a[href*="_album"], .views-field-title a[href*="_album"], .views-field-name a[href*="_album"]').each((_, el) => {
+  // Expanded selector to catch more link patterns
+  $('.view-content a[href*="_album"], .views-field-title a[href*="_album"], .views-field-name a[href*="_album"], .views-field-title a, .views-field-name a').each((_, el) => {
     const href = ($(el).attr("href") ?? "").split("?")[0] ?? "";
     if (!href.startsWith("/")) return;
     const path = href.slice(1);
-    if (!path || seen.has(path)) return;
+    
+    // Skip pagination, category links, etc.
+    if (!path || seen.has(path) || path.includes('?') || path.includes('page=')) return;
+    
     seen.add(path);
-
-    const title = $(el).text().trim() || path.split("/").pop()?.replace(/_album/gi, "").replace(/_/g, " ") || "Album";
+    const title = $(el).text().trim() || path.split("/").pop()?.replace(/_/g, " ") || "Album";
     albums.push({ path, title });
   });
 
