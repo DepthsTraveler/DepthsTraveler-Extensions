@@ -44,16 +44,18 @@ function absolute(url: string | undefined): string {
   return url;
 }
 
-/** Items on the site's list pages (New, Best, Updated, search), both layouts. */
+/** Items on the site's list pages (New, Best, Updated, search, pictures), all layouts. */
 export function parseList(html: string): { items: ListItem[]; hasNext: boolean } {
   const $ = cheerio.load(html);
   const items: ListItem[] = [];
   const seen = new Set<string>();
-  $(".view-content .views-field-title a, .view-content td strong a").each((_, el) => {
+  $(".view-content .views-field-title a, .view-content .views-field-name a, .view-content td strong a").each((_, el) => {
     const href = $(el).attr("href") ?? "";
     if (!href.startsWith("/") || href.startsWith("//")) return;
     const path = href.slice(1).split("?")[0] ?? "";
     if (!path || seen.has(path)) return;
+    // Skip tag, search and index links that share the same container.
+    if (/^(category|tag|search|alphabetical|author_index|user\/)/.test(path)) return;
     seen.add(path);
     const cell = $(el).closest(".views-row, td");
     const img = cell.find("img").first();
@@ -63,6 +65,28 @@ export function parseList(html: string): { items: ListItem[]; hasNext: boolean }
     items.push({ path, title: $(el).text().trim(), cover });
   });
   return { items, hasNext: $(".pager-next a").length > 0 };
+}
+
+/**
+ * Album links on a picture category page that itself has no gallery but lists
+ * its albums as child pages. Used for the Artist Albums flow.
+ */
+export function parseAlbumLinks(html: string): { path: string; name: string }[] {
+  const $ = cheerio.load(html);
+  const links: { path: string; name: string }[] = [];
+  const seen = new Set<string>();
+  $("a[href]").each((_, el) => {
+    const href = ($(el).attr("href") ?? "").split("?")[0] ?? "";
+    if (!href.startsWith("/") || seen.has(href)) return;
+    const path = href.slice(1);
+    if (!path) return;
+    const text = $(el).text().trim();
+    const isAlbum = /_album|_gallery|\/album\/|\/gallery\//i.test(path) || /^album/i.test(text) || /gallery/i.test(text);
+    if (!isAlbum) return;
+    seen.add(href);
+    links.push({ path, name: text });
+  });
+  return links;
 }
 
 export function parseComic(html: string): ComicInfo {
