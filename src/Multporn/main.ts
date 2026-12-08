@@ -162,7 +162,7 @@ const SEARCH_MODES: SortingOption[] = [
 ];
 
 /** Readable kinds of item from the site's own search; anything else (videos, games, pictures) is skipped. */
-const TITLE_KINDS = [/^comics\//, /^hentai_manga\//, /^gay_porn_comics\//, /^pictures\// /^mp\d+$/];
+const TITLE_KINDS = [/^comics\//, /^hentai_manga\//, /^gay_porn_comics\//, /^pictures\//, /^mp\d+$/];
 
 /** A title search keeps reading result pages until it has this many comics. */
 const MIN_TITLE_RESULTS = 10;
