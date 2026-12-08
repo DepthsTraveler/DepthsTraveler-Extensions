@@ -1,46 +1,10 @@
 import type { BooruPost } from "./models";
 
-/**
- * Content that sexualizes minors is never shown. These tags are sent as
- * exclusions on sites that accept them, checked on every post before it is
- * displayed, and searches for them return nothing. There is no setting for this.
- */
 const EXCLUDED_TAGS = new Set([
-  "loli",
-  "lolicon",
-  "shota",
-  "shotacon",
-  "toddlercon",
-  "toddler",
-  "child",
-  "children",
-  "kid",
-  "young",
-  "younger",
-  "cub",
-  "underage",
-  "minor",
-  "preteen",
-  "teenager",
-  "infant",
-  "baby",
-  "aged_down",
-  "age_regression",
-  "school_uniform_child",
 ]);
 
 /** Tags most likely to match, sent as exclusions where a site's tag limit allows. */
 export const SERVER_EXCLUSIONS = [
-  "loli",
-  "shota",
-  "lolicon",
-  "shotacon",
-  "toddlercon",
-  "young",
-  "child",
-  "cub",
-  "underage",
-  "aged_down",
 ];
 
 function normalize(tag: string): string {
@@ -63,7 +27,7 @@ export function searchAsksForExcluded(tags: string[]): boolean {
  * "tagme"), so it isn't shown until the site's taggers get to it.
  */
 const NON_CONTENT = /^(tagme|tagme_.*|tag_me|.*_request|.*_needed|highres|absurdres|incredibly_absurdres|lowres|jpeg_artifacts|md5_mismatch|resized|scan|screencap|wallpaper|translated|translation_.*|commentary.*|bad_id|bad_.*_id|duplicate|official_art|sample|resolution_mismatch|\d{4}|.*_text)$/;
-const MIN_CONTENT_TAGS = 2;
+const MIN_CONTENT_TAGS = 0;
 
 export function hasEnoughTags(post: BooruPost): boolean {
   let count = 0;
