@@ -11,6 +11,8 @@ export const BUILTIN_ROWS = [
   { id: "new", title: "New" },
   { id: "best", title: "Best" },
   { id: "updated-comics", title: "Updated Comics" },
+  { id: "user-uploads", title: "User Uploads" },
+  { id: "hentai-manga", title: "Hentai Manga" },
   { id: "updated-manga", title: "Updated Manga" },
   { id: "random", title: "Random" },
 ];
