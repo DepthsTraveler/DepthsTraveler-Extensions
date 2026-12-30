@@ -1,8 +1,8 @@
 {
-  "buildTime": "2026-12-30T19:45:42.186Z",
+  "buildTime": "2026-12-30T21:29:56.871Z",
   "builtWith": {
-    "toolchain": "1.0.0-alpha.92",
-    "types": "1.0.0-alpha.92"
+    "toolchain": "1.0.0-alpha.95",
+    "types": "1.0.0-alpha.95"
   },
   "repository": {
     "name": "DepthsTraveler's Extensions",
@@ -162,6 +162,29 @@
         }
       ],
       "id": "ReadComicsOnline"
+    },
+    {
+      "name": "Toonkotsu",
+      "description": "Extension that pulls content from toonkotsu.com.",
+      "version": "1.0.0-alpha.41",
+      "icon": "icon.png",
+      "language": "en",
+      "contentRating": "MATURE",
+      "capabilities": [
+        1,
+        16,
+        4,
+        64,
+        32
+      ],
+      "badges": [],
+      "developers": [
+        {
+          "name": "Popmango",
+          "github": "https://github.com/PoppingMangoSources"
+        }
+      ],
+      "id": "Toonkotsu"
     }
   ]
 }
